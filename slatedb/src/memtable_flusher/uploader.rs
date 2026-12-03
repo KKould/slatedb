@@ -21,6 +21,7 @@ use crate::error::SlateDBError;
 use crate::flush::{should_retry_upload_error, SegmentedSstHandle};
 use crate::mem_table::ImmutableMemtable;
 use crate::retrying_object_store::MAX_RETRY_DELAY;
+use crate::tablestore::TableTypes;
 use crate::utils::SafeSender;
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -114,8 +115,8 @@ pub(crate) struct Uploader {
 }
 
 impl Uploader {
-    pub(crate) fn start(
-        db: Arc<DbInner>,
+    pub(crate) fn start<TT: TableTypes>(
+        db: Arc<DbInner<TT>>,
         closed_result: &dyn ClosedResultWriter,
         tracker_tx: SafeSender<TrackerMessage>,
         executor: &MessageHandlerExecutor,
@@ -133,10 +134,10 @@ impl Uploader {
         Ok(uploader)
     }
 
-    pub(crate) fn build_handlers(
-        db: Arc<DbInner>,
+    pub(crate) fn build_handlers<TT: TableTypes>(
+        db: Arc<DbInner<TT>>,
         tracker_tx: SafeSender<TrackerMessage>,
-    ) -> Vec<UploadHandler> {
+    ) -> Vec<UploadHandler<TT>> {
         let parallelism = db.settings.l0_flush_parallelism;
         let upload_slots = Arc::new(Semaphore::new(parallelism));
         // A failed upload retries after `manifest_poll_interval`, capped so a
@@ -167,16 +168,16 @@ impl Uploader {
 }
 
 /// Streams each job's SSTs under the shared upload limit.
-pub(crate) struct UploadHandler {
-    db: Arc<DbInner>,
+pub(crate) struct UploadHandler<TT: TableTypes> {
+    db: Arc<DbInner<TT>>,
     tracker_tx: SafeSender<TrackerMessage>,
     retry_backoff: Duration,
     upload_slots: Arc<Semaphore>,
 }
 
-impl UploadHandler {
+impl<TT: TableTypes> UploadHandler<TT> {
     pub(crate) fn new(
-        db: Arc<DbInner>,
+        db: Arc<DbInner<TT>>,
         tracker_tx: SafeSender<TrackerMessage>,
         retry_backoff: Duration,
         upload_slots: Arc<Semaphore>,
@@ -243,7 +244,7 @@ impl UploadHandler {
     }
 }
 
-impl MessageHandler<UploadJob> for UploadHandler {
+impl<TT: TableTypes> MessageHandler<UploadJob> for UploadHandler<TT> {
     type Notifier = crate::dispatcher::NoNotifier;
 
     async fn handle(&mut self, job: UploadJob) -> Result<(), SlateDBError> {
@@ -278,6 +279,7 @@ mod tests {
     use crate::db::DbInner;
     use crate::db_cache::test_utils::TestCache;
     use crate::db_cache::CacheTarget;
+    use crate::db_cache::NoDbCache;
     use crate::db_cache::{CachedKey, DbCache};
     use crate::db_state::{SsTableId, SsTableView};
     use crate::db_status::{ClosedResultWriter, DbStatusManager};
@@ -290,6 +292,8 @@ mod tests {
     use crate::paths::PathResolver;
     use crate::retrying_object_store::MAX_RETRY_DELAY;
     use crate::sst_iter::{SstIterator, SstIteratorOptions};
+    use crate::tablestore::TableTypes;
+    use crate::tablestore::Tables;
     use crate::tablestore::{TableStore, TableStoreKind};
     use crate::test_utils::{FixedThreeBytePrefixExtractor, GatedObjectStore};
     use crate::types::{RowEntry, ValueDeletable};
@@ -346,7 +350,7 @@ mod tests {
         prefixes.into_iter().map(|p| (p, Ulid::new())).collect()
     }
 
-    async fn setup_db(path: &str, fp_registry: Arc<FailPointRegistry>) -> Arc<DbInner> {
+    async fn setup_db(path: &str, fp_registry: Arc<FailPointRegistry>) -> Arc<DbInner<Tables>> {
         setup_db_with_extractor(path, fp_registry, None).await
     }
 
@@ -354,7 +358,7 @@ mod tests {
         path: &str,
         fp_registry: Arc<FailPointRegistry>,
         settings: Settings,
-    ) -> Arc<DbInner> {
+    ) -> Arc<DbInner<Tables>> {
         setup_db_with_cache_policy(
             path,
             fp_registry,
@@ -370,26 +374,26 @@ mod tests {
         path: &str,
         fp_registry: Arc<FailPointRegistry>,
         segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
-    ) -> Arc<DbInner> {
+    ) -> Arc<DbInner<Tables>> {
         setup_db_with_cache_policy(
             path,
             fp_registry,
             Settings::default(),
             segment_extractor,
-            None,
+            None::<Arc<NoDbCache>>,
             BlockCachePolicy::default(),
         )
         .await
     }
 
-    async fn setup_db_with_cache_policy(
+    async fn setup_db_with_cache_policy<C: DbCache>(
         path: &str,
         fp_registry: Arc<FailPointRegistry>,
         settings: Settings,
         segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
-        cache: Option<Arc<dyn DbCache>>,
+        cache: Option<Arc<C>>,
         block_cache_policy: BlockCachePolicy,
-    ) -> Arc<DbInner> {
+    ) -> Arc<DbInner<Tables<C>>> {
         setup_db_with_object_store(
             path,
             fp_registry,
@@ -402,15 +406,15 @@ mod tests {
         .await
     }
 
-    async fn setup_db_with_object_store(
+    async fn setup_db_with_object_store<C: DbCache>(
         path: &str,
         fp_registry: Arc<FailPointRegistry>,
         settings: Settings,
         segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
-        cache: Option<Arc<dyn DbCache>>,
+        cache: Option<Arc<C>>,
         block_cache_policy: BlockCachePolicy,
         object_store: Arc<dyn ObjectStore>,
-    ) -> Arc<DbInner> {
+    ) -> Arc<DbInner<Tables<C>>> {
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
         let rand = Arc::new(DbRand::new(42));
         let db_metrics = MetricsRecorderHelper::noop();
@@ -461,20 +465,34 @@ mod tests {
         )
     }
 
-    fn freeze_imm(db: &DbInner, key: &[u8], value: &[u8], seq: u64) -> Arc<ImmutableMemtable> {
+    fn freeze_imm<TT: TableTypes>(
+        db: &DbInner<TT>,
+        key: &[u8],
+        value: &[u8],
+        seq: u64,
+    ) -> Arc<ImmutableMemtable> {
         let mut guard = db.state.write();
         guard.memtable().put(RowEntry::new_value(key, value, seq));
         guard.freeze_memtable(0);
         guard.state().imm_memtable.front().cloned().unwrap()
     }
 
-    fn next_upload_job(db: &DbInner, key: &[u8], value: &[u8], seq: u64) -> UploadJob {
+    fn next_upload_job<TT: TableTypes>(
+        db: &DbInner<TT>,
+        key: &[u8],
+        value: &[u8],
+        seq: u64,
+    ) -> UploadJob {
         let imm_memtable = freeze_imm(db, key, value, seq);
         let segment_sst_ids = preallocate_ids(&imm_memtable);
         UploadJob::new(imm_memtable, segment_sst_ids)
     }
 
-    fn segmented_job(db: &DbInner, first_seq: u64, segment_count: usize) -> UploadJob {
+    fn segmented_job<TT: TableTypes>(
+        db: &DbInner<TT>,
+        first_seq: u64,
+        segment_count: usize,
+    ) -> UploadJob {
         let mut guard = db.state.write();
         let prefixes = (0..segment_count)
             .map(|i| {
@@ -882,7 +900,7 @@ mod tests {
         }
     }
 
-    fn start_test_uploader(db: &Arc<DbInner>) -> TestUploader {
+    fn start_test_uploader<TT: TableTypes>(db: &Arc<DbInner<TT>>) -> TestUploader {
         let closed_result: WatchableOnceCell<Result<(), SlateDBError>> = WatchableOnceCell::new();
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
         let (tracker_tx, tracker_rx) =
@@ -966,7 +984,10 @@ mod tests {
     }
 
     /// Freezes one memtable holding `entries`, in order, as an upload job.
-    fn upload_job_of(db: &DbInner, entries: &[(&[u8], &[u8], u64)]) -> UploadJob {
+    fn upload_job_of<TT: TableTypes>(
+        db: &DbInner<TT>,
+        entries: &[(&[u8], &[u8], u64)],
+    ) -> UploadJob {
         let imm_memtable = {
             let mut guard = db.state.write();
             for (key, value, seq) in entries {
@@ -980,8 +1001,8 @@ mod tests {
     }
 
     /// Uploads `job` and returns the (key, seq, value) entries of its SST.
-    async fn uploaded_entries(
-        db: &Arc<DbInner>,
+    async fn uploaded_entries<TT: TableTypes>(
+        db: &Arc<DbInner<TT>>,
         job: UploadJob,
     ) -> Vec<(Bytes, u64, ValueDeletable)> {
         let test = start_test_uploader(db);

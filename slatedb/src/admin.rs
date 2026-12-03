@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::format::sst::BlockTransformer;
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -55,6 +55,7 @@ pub(crate) type AdminWal<A> = EitherWal<Arc<SlateDbWalAdmin>, Arc<A>>;
 pub struct Admin<
     A: WalAdmin = NoCustomWal,
     F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+    B: BlockTransformer = NoBlockTransformer,
 > {
     /// The path to the database.
     pub(crate) path: Path,
@@ -70,12 +71,12 @@ pub struct Admin<
     pub(crate) metrics_recorder: Arc<dyn MetricsRecorder>,
     pub(crate) compaction_filter_supplier: Option<Arc<F>>,
     pub(crate) merge_operator: Option<MergeOperatorType>,
-    pub(crate) block_transformer: Option<Arc<dyn BlockTransformer>>,
+    pub(crate) block_transformer: Option<Arc<B>>,
     pub(crate) wal: AdminWal<A>,
     pub(crate) retrying_main_object_store: Arc<dyn ObjectStore>,
 }
 
-impl<A: WalAdmin, F: CompactionFilterSupplier> Admin<A, F> {
+impl<A: WalAdmin, F: CompactionFilterSupplier, B: BlockTransformer> Admin<A, F, B> {
     /// Read-only access to a specific or the latest manifest file.
     ///
     /// ## Arguments
@@ -454,7 +455,7 @@ impl<A: WalAdmin, F: CompactionFilterSupplier> Admin<A, F> {
     pub(crate) fn compactor_builder(
         &self,
         options: crate::config::CompactorOptions,
-    ) -> crate::CompactorBuilder<Path, F> {
+    ) -> crate::CompactorBuilder<Path, F, B> {
         #[allow(unused_mut)]
         let mut builder = crate::CompactorBuilder::new_generic(
             self.path.clone(),
@@ -474,7 +475,7 @@ impl<A: WalAdmin, F: CompactionFilterSupplier> Admin<A, F> {
         }
 
         if let Some(block_transformer) = &self.block_transformer {
-            builder = builder.with_block_transformer(block_transformer.clone());
+            builder.set_block_transformer(block_transformer.clone());
         }
 
         builder
@@ -485,7 +486,7 @@ impl<A: WalAdmin, F: CompactionFilterSupplier> Admin<A, F> {
     pub(crate) fn compaction_worker_builder(
         &self,
         options: crate::config::CompactionWorkerOptions,
-    ) -> crate::CompactionWorkerBuilder<Path, F> {
+    ) -> crate::CompactionWorkerBuilder<Path, F, B> {
         #[allow(unused_mut)]
         let mut builder = crate::CompactionWorkerBuilder::new_generic(
             self.path.clone(),
@@ -505,7 +506,7 @@ impl<A: WalAdmin, F: CompactionFilterSupplier> Admin<A, F> {
         }
 
         if let Some(block_transformer) = &self.block_transformer {
-            builder = builder.with_block_transformer(block_transformer.clone());
+            builder.set_block_transformer(block_transformer.clone());
         }
 
         builder

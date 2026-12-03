@@ -22,7 +22,7 @@ use crate::utils::spawn_with_optional_subscriber;
 use crate::{
     iter::{IterationOrder, RowEntryIterator},
     partitioned_keyspace,
-    tablestore::TableStore,
+    tablestore::{TableStore, TableTypes, Tables},
     types::RowEntry,
     utils::panic_string,
 };
@@ -347,14 +347,14 @@ impl FilterEvaluator {
     }
 }
 
-pub(crate) struct InternalSstIterator<'a> {
+pub(crate) struct InternalSstIterator<'a, TT: TableTypes = Tables> {
     view: SstView<'a>,
     index: Option<Arc<SsTableIndexOwned>>,
     state: IteratorState,
     next_block_idx_to_fetch: usize,
     block_idx_range: Range<usize>,
     fetch_tasks: VecDeque<FetchTask>,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<TT>>,
     options: SstIteratorOptions,
     tracing_context: Option<SstTracingContext>,
     /// Buffer for descending iteration to maintain correct sequence order within keys.
@@ -364,10 +364,10 @@ pub(crate) struct InternalSstIterator<'a> {
     pending_entry: Option<RowEntry>,
 }
 
-impl<'a> InternalSstIterator<'a> {
+impl<'a, TT: TableTypes> InternalSstIterator<'a, TT> {
     fn new(
         view: SstView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
     ) -> Result<Self, SlateDBError> {
@@ -398,7 +398,7 @@ impl<'a> InternalSstIterator<'a> {
         &self.view
     }
 
-    fn table_store(&self) -> &Arc<TableStore> {
+    fn table_store(&self) -> &Arc<TableStore<TT>> {
         &self.table_store
     }
 
@@ -418,7 +418,7 @@ impl<'a> InternalSstIterator<'a> {
     fn new_owned<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -432,7 +432,7 @@ impl<'a> InternalSstIterator<'a> {
     fn new_borrowed<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         let Some(view_range) = table.calculate_view_range(BytesRange::from(range)) else {
@@ -445,7 +445,7 @@ impl<'a> InternalSstIterator<'a> {
     fn for_key(
         table: &'a SsTableView,
         key: &'a [u8],
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         Self::new_borrowed(
@@ -752,7 +752,7 @@ impl<'a> InternalSstIterator<'a> {
     }
 }
 
-impl RowEntryIterator for InternalSstIterator<'_> {
+impl<TT: TableTypes> RowEntryIterator for InternalSstIterator<'_, TT> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         if !self.state.is_initialized() {
             self.advance_block().await?;
@@ -894,14 +894,14 @@ impl RowEntryIterator for InternalSstIterator<'_> {
     }
 }
 
-struct FilterIterator<'a> {
-    inner: InternalSstIterator<'a>,
+struct FilterIterator<'a, TT: TableTypes = Tables> {
+    inner: InternalSstIterator<'a, TT>,
     filter: FilterEvaluator,
     initialized: bool,
 }
 
-impl<'a> FilterIterator<'a> {
-    fn new(inner: InternalSstIterator<'a>, filter: FilterEvaluator) -> Self {
+impl<'a, TT: TableTypes> FilterIterator<'a, TT> {
+    fn new(inner: InternalSstIterator<'a, TT>, filter: FilterEvaluator) -> Self {
         Self {
             inner,
             filter,
@@ -928,7 +928,7 @@ impl<'a> FilterIterator<'a> {
     }
 }
 
-impl RowEntryIterator for FilterIterator<'_> {
+impl<TT: TableTypes> RowEntryIterator for FilterIterator<'_, TT> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         if !self.initialized {
             let filters = self.read_filters().await?;
@@ -976,17 +976,17 @@ impl RowEntryIterator for FilterIterator<'_> {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum SstIteratorDelegate<'a> {
-    Direct(InternalSstIterator<'a>),
-    Filter(FilterIterator<'a>),
+enum SstIteratorDelegate<'a, TT: TableTypes = Tables> {
+    Direct(InternalSstIterator<'a, TT>),
+    Filter(FilterIterator<'a, TT>),
 }
 
-pub(crate) struct SstIterator<'a> {
-    delegate: SstIteratorDelegate<'a>,
+pub(crate) struct SstIterator<'a, TT: TableTypes = Tables> {
+    delegate: SstIteratorDelegate<'a, TT>,
 }
 
-impl<'a> SstIterator<'a> {
-    fn from_internal(internal: InternalSstIterator<'a>, db_stats: Option<DbStats>) -> Self {
+impl<'a, TT: TableTypes> SstIterator<'a, TT> {
+    fn from_internal(internal: InternalSstIterator<'a, TT>, db_stats: Option<DbStats>) -> Self {
         let point_key = internal.view().point_key().map(Bytes::copy_from_slice);
         let prefix = internal.options.prefix.clone();
         let range = internal.view().bounds();
@@ -1032,7 +1032,7 @@ impl<'a> SstIterator<'a> {
     #[allow(dead_code)]
     pub(crate) fn new(
         view: SstView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         Self::new_with_stats(view, table_store, options, None, None)
@@ -1040,7 +1040,7 @@ impl<'a> SstIterator<'a> {
 
     pub(crate) fn new_with_stats(
         view: SstView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -1053,7 +1053,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn new_owned_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -1067,7 +1067,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn new_owned<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1078,7 +1078,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn new_owned_initialized<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         Self::new_owned_initialized_with_stats(range, table, table_store, options, None, None).await
@@ -1087,7 +1087,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn new_owned_initialized_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -1121,7 +1121,7 @@ impl<'a> SstIterator<'a> {
     fn new_borrowed_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1133,7 +1133,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn new_borrowed<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         Self::new_borrowed_with_stats(range, table, table_store, options, None)
@@ -1142,7 +1142,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn new_borrowed_initialized<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         let internal = InternalSstIterator::new_borrowed(range, table, table_store, options)?;
@@ -1170,7 +1170,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn for_key_with_stats(
         table: &'a SsTableView,
         key: &'a [u8],
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1182,7 +1182,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn for_key_with_stats_initialized(
         table: &'a SsTableView,
         key: &'a [u8],
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1208,7 +1208,7 @@ impl<'a> SstIterator<'a> {
     }
 }
 
-impl RowEntryIterator for SstIterator<'_> {
+impl<TT: TableTypes> RowEntryIterator for SstIterator<'_, TT> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         match &mut self.delegate {
             SstIteratorDelegate::Direct(inner) => inner.init().await,
@@ -1275,7 +1275,6 @@ mod tests {
     use crate::tablestore::TableStoreKind;
     use crate::test_utils::{assert_kv, SpanRecorder};
     use crate::types::{KeyValue, ValueDeletable};
-    use async_trait::async_trait;
     use object_store::path::Path;
     use object_store::{memory::InMemory, ObjectStore, ObjectStoreExt};
     use rstest::rstest;
@@ -1304,7 +1303,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -1568,7 +1567,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             object_store.clone(),
             format.clone(),
             root_path.clone(),
@@ -1657,7 +1656,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             object_store.clone(),
             format.clone(),
             root_path.clone(),
@@ -1756,7 +1755,10 @@ mod tests {
         ))
     }
 
-    async fn build_single_block_sst(table_store: &Arc<TableStore>, keys: &[&[u8]]) -> SsTableView {
+    async fn build_single_block_sst<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
+        keys: &[&[u8]],
+    ) -> SsTableView {
         let mut builder = table_store.table_builder();
         for key in keys {
             let value = format!("v_{}", String::from_utf8_lossy(key));
@@ -1788,7 +1790,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -1983,7 +1985,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             Path::from(""),
@@ -2075,7 +2077,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -2127,7 +2129,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -2173,7 +2175,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -2216,7 +2218,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -2298,7 +2300,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -2374,9 +2376,9 @@ mod tests {
         }
     }
 
-    async fn build_sst_with_n_blocks(
+    async fn build_sst_with_n_blocks<TT: TableTypes>(
         n: usize,
-        ts: Arc<TableStore>,
+        ts: Arc<TableStore<TT>>,
         mut key_gen: OrderedBytesGenerator,
         mut val_gen: OrderedBytesGenerator,
     ) -> (SsTableView, usize) {
@@ -2510,8 +2512,8 @@ mod tests {
             .is_none());
     }
 
-    async fn build_v2_sst(
-        table_store: &Arc<TableStore>,
+    async fn build_v2_sst<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
         keys_and_values: &[(&[u8], &[u8])],
     ) -> SsTableView {
         let mut builder = table_store
@@ -2539,7 +2541,7 @@ mod tests {
             min_filter_keys: 10,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2589,7 +2591,7 @@ mod tests {
             min_filter_keys: 10,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2641,7 +2643,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2710,7 +2712,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2792,7 +2794,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2851,7 +2853,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2916,7 +2918,7 @@ mod tests {
             min_filter_keys: 100,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3069,7 +3071,7 @@ mod tests {
             min_filter_keys: 100,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3152,7 +3154,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3250,7 +3252,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3331,7 +3333,7 @@ mod tests {
     #[tokio::test]
     async fn test_next_iter_prefetch_task_cancelled() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             SsTableFormat::default(),
             Path::from(""),
@@ -3373,7 +3375,7 @@ mod tests {
             block_size: 128,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             Path::from(""),
@@ -3421,7 +3423,7 @@ mod tests {
             block_size: 128,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             Path::from(""),
@@ -3800,7 +3802,7 @@ mod tests {
             filter_policies: vec![Arc::new(RangeCapablePolicy)],
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -3846,7 +3848,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl DbCache for PointReadCache {
         async fn get_block(
             &self,
@@ -3908,7 +3909,7 @@ mod tests {
     }
 
     async fn point_read_fixture() -> (
-        Arc<TableStore>,
+        Arc<TableStore<Tables<PointReadCache>>>,
         SsTableView,
         Arc<PointReadCache>,
         Arc<dyn ObjectStore>,
@@ -4244,7 +4245,7 @@ mod tests {
             filter_policies: vec![Arc::new(RangeCapablePolicy)],
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,

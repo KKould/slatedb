@@ -627,7 +627,7 @@ impl Harness {
     ///
     /// # Panics
     /// Panics if the supplied name has already been registered on this harness.
-    pub fn actor<A>(mut self, name: impl Into<String>, actor: A) -> Self
+    pub fn actor<A>(mut self, name: impl Into<String>, mut actor: A) -> Self
     where
         A: Actor,
     {
@@ -637,7 +637,6 @@ impl Harness {
             "dst harness actor names must be unique: {name}"
         );
 
-        let mut actor = actor;
         self.actors.push(ActorRegistration {
             name,
             start: Box::new(move |ctx: ActorCtx| {

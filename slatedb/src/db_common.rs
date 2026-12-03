@@ -1,3 +1,4 @@
+use crate::tablestore::TableTypes;
 use bytes::Bytes;
 
 use crate::db::DbInner;
@@ -25,7 +26,7 @@ pub(crate) fn extract_segment_prefix(
     }
 }
 
-impl DbInner {
+impl<TT: TableTypes> DbInner<TT> {
     /// Freezes the active memtable when its estimated encoded size reaches
     /// [`Settings::max_unflushed_bytes`](crate::config::Settings::max_unflushed_bytes).
     ///

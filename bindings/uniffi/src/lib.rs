@@ -27,6 +27,55 @@ mod wal_reader;
 mod write_batch;
 mod write_handle;
 
+/// The core database type behind [`Db`].
+pub(crate) type CoreDb =
+    slatedb::Db<db_cache::CacheImpl, block_transformer::BlockTransformerAdapter>;
+
+/// The core reader type behind [`DbReader`].
+pub(crate) type CoreDbReader =
+    slatedb::DbReader<db_cache::CacheImpl, block_transformer::BlockTransformerAdapter>;
+
+/// The core iterator type behind [`DbIterator`].
+pub(crate) type CoreDbIterator =
+    slatedb::DbIterator<db_cache::CacheImpl, block_transformer::BlockTransformerAdapter>;
+
+/// The core snapshot type behind [`DbSnapshot`].
+pub(crate) type CoreDbSnapshot =
+    slatedb::DbSnapshot<db_cache::CacheImpl, block_transformer::BlockTransformerAdapter>;
+
+/// The core transaction type behind [`DbTransaction`].
+pub(crate) type CoreDbTransaction =
+    slatedb::DbTransaction<db_cache::CacheImpl, block_transformer::BlockTransformerAdapter>;
+
+/// The core builder type behind [`DbBuilder`].
+pub(crate) type CoreDbBuilder = slatedb::DbBuilder<
+    String,
+    slatedb::wal::NoCustomWal,
+    slatedb::NoGcFilter,
+    slatedb::wal::NoCustomWal,
+    slatedb::NoCompactionFilterSupplier,
+    block_transformer::BlockTransformerAdapter,
+    db_cache::CacheImpl,
+>;
+
+/// The core builder type behind [`DbReaderBuilder`].
+pub(crate) type CoreDbReaderBuilder = slatedb::DbReaderBuilder<
+    String,
+    slatedb::wal::NoCustomWal,
+    block_transformer::BlockTransformerAdapter,
+    db_cache::CacheImpl,
+>;
+
+/// Returns a core builder that uses the bindings' cache and transformer types.
+pub(crate) fn core_db_builder(
+    path: String,
+    object_store: std::sync::Arc<dyn slatedb::object_store::ObjectStore>,
+) -> CoreDbBuilder {
+    slatedb::Db::builder(path, object_store)
+        .map_db_cache(|cache| std::sync::Arc::new(db_cache::CacheImpl::Default(cache)))
+        .map_block_transformer(|transformer| match *transformer {})
+}
+
 pub use admin::Admin;
 pub use block_transformer::BlockTransformer;
 pub use builder::{AdminBuilder, CloneBuilder, DbBuilder, DbReaderBuilder};

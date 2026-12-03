@@ -32,11 +32,10 @@
 //!
 
 use crate::db_cache::{
-    instrumented_loader, CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache,
-    DEFAULT_MAX_CAPACITY,
+    CacheFetch, CacheLoadFuture, CacheLookup, CachedEntry, CachedKey, DbCache, DEFAULT_MAX_CAPACITY,
 };
 use crate::error::SlateDBError;
-use async_trait::async_trait;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use sysinfo::{CpuRefreshKind, System};
 
@@ -123,7 +122,6 @@ impl Default for FoyerCache {
     }
 }
 
-#[async_trait]
 impl DbCache for FoyerCache {
     async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
         Ok(self.inner.get(key).map(|entry| entry.value().clone()))
@@ -154,35 +152,51 @@ impl DbCache for FoyerCache {
         0
     }
 
-    async fn fetch_block(
+    async fn fetch_block<L, Fut>(
         &self,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
+        loader: L,
+    ) -> Result<CacheFetch, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
         self.dedup_fetch(key, loader).await
     }
 
-    async fn fetch_index(
+    async fn fetch_index<L, Fut>(
         &self,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
+        loader: L,
+    ) -> Result<CacheFetch, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
         self.dedup_fetch(key, loader).await
     }
 
-    async fn fetch_filter(
+    async fn fetch_filter<L, Fut>(
         &self,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
+        loader: L,
+    ) -> Result<CacheFetch, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
         self.dedup_fetch(key, loader).await
     }
 
-    async fn fetch_stats(
+    async fn fetch_stats<L, Fut>(
         &self,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
+        loader: L,
+    ) -> Result<CacheFetch, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
         self.dedup_fetch(key, loader).await
     }
 }
@@ -195,19 +209,30 @@ impl FoyerCache {
     /// `crate::Error` value: foyer's broadcast path makes one-to-one recovery impossible for
     /// concurrent waiters, so all error returns are normalized to `SlateDBError::FoyerError`
     /// with the original chained as a source.
-    async fn dedup_fetch(
+    async fn dedup_fetch<L, Fut>(
         &self,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        let (loader, loader_ran) = instrumented_loader(loader);
-        let fetch = self
-            .inner
-            .get_or_fetch(&key, move || async move { loader().await });
+        loader: L,
+    ) -> Result<CacheFetch, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
+        // foyer calls this closure before it checks the cache and drops the future on a hit.
+        // So the future, not the closure, records that the loader ran.
+        let loader_ran = Arc::new(AtomicBool::new(false));
+        let ran = loader_ran.clone();
+        let fetch = self.inner.get_or_fetch(&key, move || {
+            let load = loader();
+            async move {
+                ran.store(true, Ordering::Relaxed);
+                load.await
+            }
+        });
         match fetch.await {
             Ok(entry) => Ok(CacheFetch {
                 entry: entry.value().clone(),
-                lookup: if loader_ran.was_called() {
+                lookup: if loader_ran.load(Ordering::Relaxed) {
                     CacheLookup::Miss
                 } else {
                     CacheLookup::Hit
@@ -221,6 +246,7 @@ impl FoyerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db_cache::CacheLoadFuture;
     use crate::db_state::SsTableId;
     use crate::format::block::Block;
     use crate::format::sst::{BlockBuilder, SsTableFormat};
@@ -260,7 +286,7 @@ mod tests {
     }
 
     async fn entries() -> [CachedEntry; 4] {
-        let format = SsTableFormat::default();
+        let format = SsTableFormat::<crate::NoBlockTransformer>::default();
         let mut builder = format.table_builder();
         builder
             .add(RowEntry::new_value(b"key", b"value", 1))
@@ -277,12 +303,16 @@ mod tests {
         ]
     }
 
-    async fn fetch(
+    async fn fetch<L, Fut>(
         cache: &FoyerCache,
         kind: usize,
         key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CachedEntry, crate::Error> {
+        loader: L,
+    ) -> Result<CachedEntry, crate::Error>
+    where
+        L: FnOnce() -> Fut + Send,
+        Fut: CacheLoadFuture,
+    {
         let fetched = match kind {
             0 => cache.fetch_block(key, loader).await,
             1 => cache.fetch_index(key, loader).await,
@@ -347,13 +377,11 @@ mod tests {
                     let loads = loads.clone();
                     let entry = entry.clone();
                     let mut ready = ready.clone();
-                    let loader: CacheLoader = Box::new(move || {
-                        Box::pin(async move {
-                            loads.fetch_add(1, Ordering::SeqCst);
-                            ready.wait_for(|ready| *ready).await.unwrap();
-                            Ok(entry)
-                        })
-                    });
+                    let loader = move || async move {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        ready.wait_for(|ready| *ready).await.unwrap();
+                        Ok(entry)
+                    };
                     let mut future =
                         Box::pin(async move { fetch(&cache, kind, key(0), loader).await.unwrap() });
                     assert!(futures::poll!(future.as_mut()).is_pending());
@@ -389,16 +417,15 @@ mod tests {
             .unwrap());
         let entry = CachedEntry::with_block(&builder.build().unwrap());
         let block = entry.block().unwrap();
-        let loader: CacheLoader = Box::new(move || Box::pin(async move { Ok(entry) }));
+        let loader = move || async move { Ok(entry) };
 
         let first = cache.fetch_block(key.clone(), loader).await.unwrap();
         assert_eq!(first.lookup, CacheLookup::Miss);
         assert!(Arc::ptr_eq(&first.entry.block().unwrap(), &block));
         let second = cache
-            .fetch_block(
-                key,
-                Box::new(|| panic!("A cache hit must not run the loader.")),
-            )
+            .fetch_block(key, || async {
+                panic!("A cache hit must not run the loader.")
+            })
             .await
             .unwrap();
         assert_eq!(second.lookup, CacheLookup::Hit);

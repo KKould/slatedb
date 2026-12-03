@@ -11,6 +11,7 @@
 //! - manifest mutation
 //! - manifest durability sequencing
 
+use crate::tablestore::TableTypes;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -117,8 +118,8 @@ impl std::fmt::Debug for TrackerMessage {
     }
 }
 
-pub(super) struct FlushTracker {
-    inner: Arc<DbInner>,
+pub(super) struct FlushTracker<TT: TableTypes> {
+    inner: Arc<DbInner<TT>>,
     uploader: Uploader,
     manifest_writer: ManifestWriter,
     frontier: TrackedImmFrontier,
@@ -131,9 +132,9 @@ pub(super) struct FlushTracker {
     l0_stalls: u64,
 }
 
-impl FlushTracker {
+impl<TT: TableTypes> FlushTracker<TT> {
     pub(super) fn new(
-        inner: Arc<DbInner>,
+        inner: Arc<DbInner<TT>>,
         uploader: Uploader,
         manifest_writer: ManifestWriter,
         l0_stall_tx: watch::Sender<u64>,
@@ -151,7 +152,7 @@ impl FlushTracker {
     }
 }
 
-impl MessageHandler<TrackerMessage> for FlushTracker {
+impl<TT: TableTypes> MessageHandler<TrackerMessage> for FlushTracker<TT> {
     type Notifier = crate::dispatcher::NoNotifier;
 
     async fn handle(&mut self, message: TrackerMessage) -> Result<(), SlateDBError> {
@@ -198,7 +199,7 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
     }
 }
 
-impl FlushTracker {
+impl<TT: TableTypes> FlushTracker<TT> {
     async fn handle_flush_request(
         &mut self,
         target: FlushTarget,
@@ -423,7 +424,10 @@ impl FlushTracker {
 /// Without an extractor the sole segment is the compatibility-encoded
 /// `prefix=""` segment; with one, the segments are the imm's touched prefixes.
 /// A segment that retention later prunes to empty simply leaves its id unused.
-fn allocate_segment_sst_ids(inner: &DbInner, imm: &ImmutableMemtable) -> BTreeMap<Bytes, Ulid> {
+fn allocate_segment_sst_ids<TT: TableTypes>(
+    inner: &DbInner<TT>,
+    imm: &ImmutableMemtable,
+) -> BTreeMap<Bytes, Ulid> {
     let prefixes: BTreeSet<Bytes> = if inner.segment_extractor.is_some() {
         imm.touched_segments()
     } else {

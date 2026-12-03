@@ -7,6 +7,7 @@ use crate::format::sst::{SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2};
 use crate::iter::{IterationOrder, RowEntryIterator};
 use crate::read_trace::ReadTrace;
 use crate::tablestore::TableStore;
+use crate::tablestore::TableTypes;
 use bytes::{Buf, BufMut, Bytes};
 use futures::FutureExt;
 use log::error;
@@ -204,8 +205,8 @@ pub(crate) fn with_optional_subscriber<F: Future>(future: F) -> impl Future<Outp
 ///
 /// ## Errors
 /// - `SlateDBError`: if reading the index or blocks fails.
-pub(crate) async fn last_written_key_and_seq(
-    table_store: Arc<TableStore>,
+pub(crate) async fn last_written_key_and_seq<TT: TableTypes>(
+    table_store: Arc<TableStore<TT>>,
     output_sst: &SsTableHandle,
     segment: &Bytes,
 ) -> Result<Option<(Bytes, u64)>, SlateDBError> {

@@ -1,5 +1,6 @@
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::error::SlateDBError;
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use crate::manifest::Manifest;
 use crate::utils::WatchableOnceCellReader;
 use crate::wal::slatedb::iterator::{
@@ -32,10 +33,10 @@ impl From<&Settings> for SlateDbWalWriterInitOptions {
     }
 }
 
-pub(crate) struct SlateDbWalWriterInit {
+pub(crate) struct SlateDbWalWriterInit<B: BlockTransformer = NoBlockTransformer> {
     closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
     recorder: MetricsRecorderHelper,
-    table_store: Arc<WalTableStore>,
+    table_store: Arc<WalTableStore<B>>,
     max_wal_bytes_size: usize,
     max_wal_flushes_before_l0_flush: u64,
     max_flush_interval: Option<Duration>,
@@ -45,11 +46,11 @@ pub(crate) struct SlateDbWalWriterInit {
     fp_tx: FailPointTx,
 }
 
-impl SlateDbWalWriterInit {
+impl<B: BlockTransformer> SlateDbWalWriterInit<B> {
     pub(crate) async fn load(
         closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
         recorder: MetricsRecorderHelper,
-        table_store: Arc<WalTableStore>,
+        table_store: Arc<WalTableStore<B>>,
         options: SlateDbWalWriterInitOptions,
         manifest: &Manifest,
         task_executor: Arc<MessageHandlerExecutor>,
@@ -74,14 +75,14 @@ impl SlateDbWalWriterInit {
     }
 }
 
-impl wal::WriterInit for SlateDbWalWriterInit {
-    type Iterator = SlateDbWalIterator;
-    type Writer = SlateDbWalWriter;
+impl<B: BlockTransformer> wal::WriterInit for SlateDbWalWriterInit<B> {
+    type Iterator = SlateDbWalIterator<B>;
+    type Writer = SlateDbWalWriter<B>;
 
     async fn fence_and_init(
         &self,
         writer_manifest: &mut WriterManifest,
-    ) -> Result<WriterInitResult<SlateDbWalIterator, SlateDbWalWriter>, WalError> {
+    ) -> Result<WriterInitResult<SlateDbWalIterator<B>, SlateDbWalWriter<B>>, WalError> {
         let mut empty_wal_id = self.empty_wal_id;
         let mut manifest = writer_manifest.manifest();
         // verify that the empty_wal_id we computed is still valid. Its possible that between

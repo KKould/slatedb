@@ -30,6 +30,9 @@ use slatedb::db_cache::SplitCache;
 use slatedb::Db;
 use tokio::runtime::Runtime;
 
+type BenchCache = SplitCache<FoyerCache, FoyerCache>;
+type CacheDb = Db<BenchCache>;
+
 const NUM_PREFIXES: usize = 1_000;
 const KEYS_PER_PREFIX: usize = 10;
 const VALUE_LEN: usize = 100;
@@ -51,7 +54,7 @@ fn settings(num_ssts: usize) -> Settings {
     }
 }
 
-fn block_cache() -> Arc<SplitCache> {
+fn block_cache() -> Arc<BenchCache> {
     let cache = |capacity| {
         Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
             max_capacity: capacity,
@@ -75,7 +78,7 @@ fn scan_options() -> ScanOptions {
 
 /// Builds a DB with `num_ssts` L0 SSTs that each hold every key, then reads
 /// every block once so that all of them are cached.
-async fn build_db(path: &str, num_ssts: usize) -> Db {
+async fn build_db(path: &str, num_ssts: usize) -> CacheDb {
     let db = Db::builder(path, Arc::new(InMemory::new()))
         .with_settings(settings(num_ssts))
         .with_db_cache(block_cache(), 0)
@@ -116,7 +119,7 @@ async fn build_db(path: &str, num_ssts: usize) -> Db {
 
 /// Scans the keys of `num_prefixes` prefixes from `first`, and returns how
 /// many rows it read.
-async fn scan(db: &Db, first: usize, num_prefixes: usize) -> usize {
+async fn scan(db: &CacheDb, first: usize, num_prefixes: usize) -> usize {
     let last = (first + num_prefixes).min(NUM_PREFIXES);
     let end = if last == NUM_PREFIXES {
         b"q".to_vec()

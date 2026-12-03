@@ -32,7 +32,7 @@ use crate::retention_iterator::RetentionIterator;
 use crate::sorted_run_iterator::SortedRunIterator;
 use crate::sst_iter::{SstIterator, SstIteratorOptions};
 use crate::subcompaction::{plan_subcompaction_ranges, Subcompaction};
-use crate::tablestore::TableStore;
+use crate::tablestore::{TableStore, TableTypes};
 use slatedb_common::clock::SystemClock;
 use slatedb_common::DbRand;
 
@@ -47,22 +47,22 @@ use ulid::Ulid;
 
 row_entry_iterator_enum! {
     /// The two merges a compaction combines: one over its L0 SSTs, one over its sorted runs.
-    enum CompactionSource<'a> {
-        L0(Box<MergeIterator<Box<SstIterator<'a>>>>),
-        SortedRuns(Box<MergeIterator<Box<SortedRunIterator<'a>>>>),
+    enum CompactionSource<'a, TT: TableTypes> {
+        L0(Box<MergeIterator<Box<SstIterator<'a, TT>>>>),
+        SortedRuns(Box<MergeIterator<Box<SortedRunIterator<'a, TT>>>>),
     }
 }
 
 row_entry_iterator_enum! {
-    enum CompactionMerge<'a> {
-        MergeOperator(Box<MergeOperatorIterator<MergeIterator<CompactionSource<'a>>>>),
+    enum CompactionMerge<'a, TT: TableTypes> {
+        MergeOperator(Box<MergeOperatorIterator<MergeIterator<CompactionSource<'a, TT>>>>),
         MergeOperatorRequired(
-            Box<MergeOperatorRequiredIterator<MergeIterator<CompactionSource<'a>>>>,
+            Box<MergeOperatorRequiredIterator<MergeIterator<CompactionSource<'a, TT>>>>,
         ),
     }
 }
 
-impl TrackedRowEntryIterator for CompactionMerge<'_> {
+impl<TT: TableTypes> TrackedRowEntryIterator for CompactionMerge<'_, TT> {
     fn bytes_processed(&self) -> u64 {
         match self {
             Self::MergeOperator(iter) => iter.bytes_processed(),
@@ -72,12 +72,12 @@ impl TrackedRowEntryIterator for CompactionMerge<'_> {
 }
 
 /// The output iterator of a compaction, with or without a compaction filter `F`.
-enum CompactionOutput<'a, F: CompactionFilter> {
-    Retained(RetentionIterator<CompactionMerge<'a>>),
-    Filtered(CompactionFilterIterator<RetentionIterator<CompactionMerge<'a>>, F>),
+enum CompactionOutput<'a, F: CompactionFilter, TT: TableTypes> {
+    Retained(RetentionIterator<CompactionMerge<'a, TT>>),
+    Filtered(CompactionFilterIterator<RetentionIterator<CompactionMerge<'a, TT>>, F>),
 }
 
-impl<F: CompactionFilter> RowEntryIterator for CompactionOutput<'_, F> {
+impl<F: CompactionFilter, TT: TableTypes> RowEntryIterator for CompactionOutput<'_, F, TT> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         match self {
             Self::Retained(iter) => iter.init().await,
@@ -100,7 +100,7 @@ impl<F: CompactionFilter> RowEntryIterator for CompactionOutput<'_, F> {
     }
 }
 
-impl<F: CompactionFilter> TrackedRowEntryIterator for CompactionOutput<'_, F> {
+impl<F: CompactionFilter, TT: TableTypes> TrackedRowEntryIterator for CompactionOutput<'_, F, TT> {
     fn bytes_processed(&self) -> u64 {
         match self {
             Self::Retained(iter) => iter.bytes_processed(),
@@ -276,11 +276,11 @@ pub(crate) trait CompactionExecutor {
 }
 
 /// Options for creating a [`TokioCompactionExecutor`].
-pub(crate) struct TokioCompactionExecutorOptions<F: CompactionFilterSupplier> {
+pub(crate) struct TokioCompactionExecutorOptions<F: CompactionFilterSupplier, TT: TableTypes> {
     pub handle: tokio::runtime::Handle,
     pub options: Arc<CompactionWorkerOptions>,
     pub worker_tx: async_channel::Sender<WorkerMessage>,
-    pub table_store: Arc<TableStore>,
+    pub table_store: Arc<TableStore<TT>>,
     pub rand: Arc<DbRand>,
     pub stats: Arc<CompactionStats>,
     pub worker_stats: WorkerStats,
@@ -289,12 +289,12 @@ pub(crate) struct TokioCompactionExecutorOptions<F: CompactionFilterSupplier> {
     pub compaction_filter_supplier: Option<Arc<F>>,
 }
 
-pub(crate) struct TokioCompactionExecutor<F: CompactionFilterSupplier> {
-    inner: Arc<TokioCompactionExecutorInner<F>>,
+pub(crate) struct TokioCompactionExecutor<F: CompactionFilterSupplier, TT: TableTypes> {
+    inner: Arc<TokioCompactionExecutorInner<F, TT>>,
 }
 
-impl<F: CompactionFilterSupplier> TokioCompactionExecutor<F> {
-    pub(crate) fn new(opts: TokioCompactionExecutorOptions<F>) -> Self {
+impl<F: CompactionFilterSupplier, TT: TableTypes> TokioCompactionExecutor<F, TT> {
+    pub(crate) fn new(opts: TokioCompactionExecutorOptions<F, TT>) -> Self {
         let stats = opts.stats;
         let merge_operator = opts.merge_operator.map(|merge_operator| {
             instrument_merge_operator(
@@ -322,7 +322,9 @@ impl<F: CompactionFilterSupplier> TokioCompactionExecutor<F> {
     }
 }
 
-impl<F: CompactionFilterSupplier> CompactionExecutor for TokioCompactionExecutor<F> {
+impl<F: CompactionFilterSupplier, TT: TableTypes> CompactionExecutor
+    for TokioCompactionExecutor<F, TT>
+{
     fn start_compaction_job(&self, compaction: StartCompactionJobArgs) {
         self.inner.start_compaction_job(compaction);
     }
@@ -356,11 +358,11 @@ enum SubcompactionEvent {
     },
 }
 
-pub(crate) struct TokioCompactionExecutorInner<F: CompactionFilterSupplier> {
+pub(crate) struct TokioCompactionExecutorInner<F: CompactionFilterSupplier, TT: TableTypes> {
     options: Arc<CompactionWorkerOptions>,
     handle: tokio::runtime::Handle,
     worker_tx: async_channel::Sender<WorkerMessage>,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<TT>>,
     tasks: Arc<Mutex<BTreeMap<Ulid, TokioCompactionTask>>>,
     rand: Arc<DbRand>,
     stats: Arc<CompactionStats>,
@@ -371,7 +373,7 @@ pub(crate) struct TokioCompactionExecutorInner<F: CompactionFilterSupplier> {
     compaction_filter_supplier: Option<Arc<F>>,
 }
 
-impl<F: CompactionFilterSupplier> TokioCompactionExecutorInner<F> {
+impl<F: CompactionFilterSupplier, TT: TableTypes> TokioCompactionExecutorInner<F, TT> {
     /// Builds input iterators for all sources (L0 and SR) restricted to `range` and
     /// wraps them with optional merge, retention, and compaction filter logic.
     ///
@@ -381,7 +383,7 @@ impl<F: CompactionFilterSupplier> TokioCompactionExecutorInner<F> {
     async fn load_iterators<'a>(
         &self,
         job_args: &'a SubcompactionArgs,
-    ) -> Result<ResumingIterator<CompactionOutput<'a, F::Filter>>, SlateDBError> {
+    ) -> Result<ResumingIterator<CompactionOutput<'a, F::Filter, TT>>, SlateDBError> {
         let retention_min_seq = job_args.retention_min_seq;
         let resume_cursor = match job_args.output_ssts.last() {
             Some(output_sst) => {
@@ -1061,6 +1063,7 @@ mod tests {
     use crate::proptest_util::arbitrary;
     use crate::sst_iter::SstView;
     use crate::tablestore::TableStoreKind;
+    use crate::tablestore::{DefaultTables, TableTypes, Tables};
     use crate::test_utils::StringConcatMergeOperator;
     use crate::test_utils::{build_row_entries, build_sorted_runs, write_ssts, GatedObjectStore};
     use crate::types::{RowEntry, ValueDeletable};
@@ -1079,8 +1082,8 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
-    async fn write_sst(
-        table_store: &Arc<TableStore>,
+    async fn write_sst<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
         entries: &[RowEntry],
         max_sst_size: usize,
     ) -> Vec<SsTableHandle> {
@@ -1506,7 +1509,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let root_path = Path::from("testdb-load-iterators");
         let clock = Arc::new(DefaultSystemClock::new());
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store.clone(),
             SsTableFormat {
                 block_size,
@@ -1522,7 +1525,7 @@ mod tests {
         } else {
             Some(0)
         };
-        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier, _>::new(
             TokioCompactionExecutorOptions {
                 handle,
                 options,
@@ -1717,7 +1720,7 @@ mod tests {
                 let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
                 let root_path = Path::from("testdb-exec-resume");
                 let clock = Arc::new(DefaultSystemClock::new());
-                let table_store = Arc::new(TableStore::new(
+                let table_store = Arc::new(TableStore::<Tables>::new(
                     object_store.clone(),
                     SsTableFormat {
                         block_size: BLOCK_SIZE,
@@ -1727,7 +1730,7 @@ mod tests {
                     None,
                     TableStoreKind::Compactor, BlockCachePolicy::default()));
 
-                let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(TokioCompactionExecutorOptions {
+                let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier, _>::new(TokioCompactionExecutorOptions {
                     handle,
                     options,
                     worker_tx: tx,
@@ -1850,7 +1853,10 @@ mod tests {
 
     /// Reads every entry out of a sorted run's output SSTs, in order, so two
     /// runs can be compared for byte-identical merged output.
-    async fn read_run_entries(table_store: &Arc<TableStore>, run: &SortedRun) -> Vec<RowEntry> {
+    async fn read_run_entries<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
+        run: &SortedRun,
+    ) -> Vec<RowEntry> {
         let mut entries = Vec::new();
         for sst in run.sst_views() {
             let mut iter = SstIterator::new(
@@ -1937,7 +1943,7 @@ mod tests {
         path: &str,
         filter: Option<Arc<F>>,
     ) -> (
-        TokioCompactionExecutor<F>,
+        TokioCompactionExecutor<F, Tables>,
         Arc<TableStore>,
         async_channel::Receiver<WorkerMessage>,
     ) {
@@ -1979,7 +1985,9 @@ mod tests {
 
     /// The overlapping multi-source inputs the split tests share: two L0s and
     /// two sorted runs over `key00000`..`key00399`, each spanning several SSTs.
-    async fn split_inputs(table_store: &Arc<TableStore>) -> (Vec<SsTableView>, Vec<SortedRun>) {
+    async fn split_inputs<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
+    ) -> (Vec<SsTableView>, Vec<SortedRun>) {
         let mut sst_views = Vec::new();
         for entries in [
             rows(0..400, 2, "l0a", 10_000),
@@ -2605,7 +2613,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = gated.clone();
         let root_path = Path::from("testdb-stop-single-job");
         let clock = Arc::new(DefaultSystemClock::new());
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store.clone(),
             SsTableFormat {
                 block_size: 64,
@@ -2617,7 +2625,7 @@ mod tests {
             BlockCachePolicy::default(),
         ));
 
-        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier, _>::new(
             TokioCompactionExecutorOptions {
                 handle,
                 options,
@@ -2737,7 +2745,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = gated.clone();
         let root_path = Path::from("testdb-flush-no-block");
         let clock = Arc::new(DefaultSystemClock::new());
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store.clone(),
             SsTableFormat {
                 block_size: 64,
@@ -2749,7 +2757,7 @@ mod tests {
             BlockCachePolicy::default(),
         ));
 
-        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier, _>::new(
             TokioCompactionExecutorOptions {
                 handle,
                 options,
@@ -2889,8 +2897,8 @@ mod tests {
 
     /// Test context for compaction executor tests.
     struct TestContext<F: CompactionFilterSupplier = NoCompactionFilterSupplier> {
-        executor: TokioCompactionExecutor<F>,
-        table_store: Arc<TableStore>,
+        executor: TokioCompactionExecutor<F, DefaultTables>,
+        table_store: Arc<TableStore<DefaultTables>>,
         rx: async_channel::Receiver<WorkerMessage>,
     }
 

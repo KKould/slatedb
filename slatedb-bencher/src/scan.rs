@@ -8,7 +8,8 @@ use std::time::Duration;
 use rand::{Rng, SeedableRng};
 use rand_xorshift::XorShiftRng;
 use slatedb::config::ScanOptions;
-use slatedb::Db;
+use slatedb::db_cache::DbCache;
+use slatedb::{BlockTransformer, Db};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::info;
@@ -45,7 +46,10 @@ impl ScanTotals {
     }
 }
 
-pub(crate) async fn run(db: Arc<Db>, args: BenchmarkScanArgs) -> Result<ScanStats, Box<dyn Error>> {
+pub(crate) async fn run<C: DbCache, B: BlockTransformer>(
+    db: Arc<Db<C, B>>,
+    args: BenchmarkScanArgs,
+) -> Result<ScanStats, Box<dyn Error>> {
     let options = ScanOptions::new()
         .with_read_ahead_bytes(args.read_ahead_bytes)
         .with_cache_blocks(args.db_args.block_cache_size.is_some());
@@ -103,8 +107,8 @@ pub(crate) async fn run(db: Arc<Db>, args: BenchmarkScanArgs) -> Result<ScanStat
     Ok(stats)
 }
 
-async fn scan(
-    db: &Db,
+async fn scan<C: DbCache, B: BlockTransformer>(
+    db: &Db<C, B>,
     start_key: &[u8],
     scan_length: u64,
     options: &ScanOptions,
@@ -145,6 +149,7 @@ mod tests {
     use clap::Parser;
     use object_store::memory::InMemory;
     use slatedb::config::{FlushOptions, FlushType};
+    use slatedb::db_cache::DbCache;
 
     #[tokio::test]
     async fn scan_counts_rows_at_the_limit_and_at_eof() {
@@ -237,7 +242,6 @@ mod tests {
             args.db_args.block_cache_size = block_cache_size;
             let (mut config, cache) = args.db_args.config().await.unwrap();
             config.compactor_options = None;
-            let cache = cache.unwrap();
             let db = Arc::new(
                 Db::builder("scan", store.clone())
                     .with_settings(config)

@@ -63,8 +63,9 @@ use crate::filter_policy::{FilterBuilder, FilterPolicy, NamedFilter};
 use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs};
 use crate::format::sst::{
     block_capacity, encoded_len_for_index, BlockBuilder, BlockBuilderWithStats, EncodedSsTable,
-    EncodedSsTableBlock, EncodedSsTableBlockBuilder, EncodedSsTableFooterBuilder, SsTableFormat,
-    SST_FORMAT_VERSION, SST_FORMAT_VERSION_LATEST, SST_FORMAT_VERSION_V2,
+    EncodedSsTableBlock, EncodedSsTableBlockBuilder, EncodedSsTableFooterBuilder,
+    NoBlockTransformer, SsTableFormat, SST_FORMAT_VERSION, SST_FORMAT_VERSION_LATEST,
+    SST_FORMAT_VERSION_V2,
 };
 use crate::sst_stats::SstStats;
 use crate::types::RowEntry;
@@ -101,8 +102,8 @@ impl BlockFormat {
     }
 }
 
-impl SsTableFormat {
-    pub(crate) fn table_builder(&self) -> EncodedSsTableBuilder {
+impl<B: BlockTransformer> SsTableFormat<B> {
+    pub(crate) fn table_builder(&self) -> EncodedSsTableBuilder<B> {
         let mut builder = EncodedSsTableBuilder::new(
             self.block_size,
             self.block_alignment,
@@ -124,7 +125,7 @@ impl SsTableFormat {
 }
 
 /// Builds an SSTable from key-value pairs.
-pub(crate) struct EncodedSsTableBuilder {
+pub(crate) struct EncodedSsTableBuilder<B: BlockTransformer = NoBlockTransformer> {
     builder: BlockBuilderWithStats,
     index_builder: flatbuffers::FlatBufferBuilder<'static, DefaultAllocator>,
     first_key: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'static, u8>>>,
@@ -144,10 +145,10 @@ pub(crate) struct EncodedSsTableBuilder {
     filter_builders: Vec<(String, Box<dyn FilterBuilder>)>,
     sst_codec: Box<dyn SsTableInfoCodec>,
     compression_codec: Option<CompressionCodec>,
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
 }
 
-impl EncodedSsTableBuilder {
+impl<B: BlockTransformer> EncodedSsTableBuilder<B> {
     /// Create a builder based on target block size and whether blocks are
     /// padded to it.
     pub(crate) fn new(
@@ -189,7 +190,7 @@ impl EncodedSsTableBuilder {
     fn block_builder(
         block_size: usize,
         block_alignment: bool,
-        block_transformer: Option<&Arc<dyn BlockTransformer>>,
+        block_transformer: Option<&Arc<B>>,
         block_format: BlockFormat,
     ) -> BlockBuilderWithStats {
         let capacity = block_capacity(
@@ -225,7 +226,7 @@ impl EncodedSsTableBuilder {
     /// # Panics
     /// Panics if called after data has been added to the builder, because
     /// the earlier blocks were sized without the transformer's overhead.
-    fn with_block_transformer(mut self, transformer: Arc<dyn BlockTransformer>) -> Self {
+    fn with_block_transformer(mut self, transformer: Arc<B>) -> Self {
         assert!(
             self.sst_first_key.is_none(),
             "cannot set block transformer after data has been added"
@@ -463,10 +464,11 @@ impl EncodedSsTableBuilder {
 
 #[cfg(test)]
 mod tests {
+    use crate::db_cache::NoDbCache;
+    use crate::tablestore::Tables;
     use rstest::rstest;
     use std::ops::Range;
 
-    use async_trait::async_trait;
     use bytes::{BufMut, BytesMut};
     use object_store::memory::InMemory;
     use object_store::path::Path;
@@ -579,7 +581,7 @@ mod tests {
         };
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store.clone(),
             format.clone(),
             root_path.clone(),
@@ -695,7 +697,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -752,7 +754,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1069,7 +1071,7 @@ mod tests {
             block_size: 64,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format.clone(),
             Path::from(""),
@@ -1275,7 +1277,7 @@ mod tests {
     ) {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1370,7 +1372,7 @@ mod tests {
             compression_codec: compression,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -1460,7 +1462,7 @@ mod tests {
             compression_codec: compression,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store.clone(),
             format,
             root_path.clone(),
@@ -1489,7 +1491,7 @@ mod tests {
             compression_codec: dummy_codec,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -1570,7 +1572,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1624,7 +1626,7 @@ mod tests {
             ..SsTableFormat::default()
         };
 
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -1703,7 +1705,7 @@ mod tests {
             ..SsTableFormat::default()
         };
 
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1760,7 +1762,7 @@ mod tests {
             block_size: 1024,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -1863,7 +1865,6 @@ mod tests {
         key: u8,
     }
 
-    #[async_trait]
     impl BlockTransformer for XorTransformer {
         async fn encode(&self, data: Bytes) -> Result<Bytes, crate::error::Error> {
             let transformed: Vec<u8> = data.iter().map(|b| b ^ self.key).collect();
@@ -1883,9 +1884,9 @@ mod tests {
 
         let format = SsTableFormat {
             block_transformer: Some(transformer.clone()),
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables<NoDbCache, _>>::new(
             object_store,
             format,
             root_path,
@@ -1961,9 +1962,9 @@ mod tests {
         let format = SsTableFormat {
             block_transformer: Some(transformer),
             compression_codec: compression,
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables<NoDbCache, _>>::new(
             object_store,
             format,
             root_path,
@@ -2064,7 +2065,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format.clone(),
             root_path,
@@ -2138,7 +2139,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format.clone(),
             root_path,
@@ -2209,7 +2210,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2318,7 +2319,7 @@ mod tests {
             compression_codec: compression,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2360,9 +2361,9 @@ mod tests {
         let transformer = Arc::new(XorTransformer { key: 0x42 });
         let format = SsTableFormat {
             block_transformer: Some(transformer),
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables<NoDbCache, _>>::new(
             object_store,
             format,
             root_path,
@@ -2409,7 +2410,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store,
             format,
             root_path,
@@ -2508,7 +2509,7 @@ mod tests {
             filter_policies: vec![policy1.clone(), policy2.clone()],
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store.clone(),
             format,
             root_path.clone(),
@@ -2572,7 +2573,7 @@ mod tests {
             filter_policies: vec![policy1.clone()],
             ..SsTableFormat::default()
         };
-        let store_partial = TableStore::new(
+        let store_partial = TableStore::<Tables>::new(
             object_store,
             format_partial,
             root_path,

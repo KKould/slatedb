@@ -2,12 +2,15 @@ use crate::compactor::{CompactionScheduler, CompactionSchedulerSupplier};
 use crate::compactor_state::{CompactionSpec, SourceId};
 use crate::compactor_state_protocols::CompactorStateView;
 use crate::config::{CompactorOptions, PutOptions, WriteOptions};
+use crate::db::DbImpl;
+use crate::db_iter::DbIteratorImpl;
 use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType};
 use crate::error::{RetryReason, SlateDBError};
 use crate::format::row::SstRowCodecV0;
 use crate::format::sst::SST_FORMAT_VERSION_LATEST;
 use crate::iter::{IterationOrder, RowEntryIterator};
 use crate::object_store_tag::ObjectStoreCallTag;
+use crate::tablestore::TableTypes;
 use crate::tablestore::{TableStore, TableStoreKind};
 use crate::types::{KeyValue, RowEntry, ValueDeletable};
 use async_trait::async_trait;
@@ -372,8 +375,6 @@ macro_rules! assert_debug_snapshot {
 
 use crate::bytes_generator::OrderedBytesGenerator;
 use crate::bytes_range::BytesRange;
-use crate::db::Db;
-use crate::db_iter::DbIterator;
 use crate::format::sst::{EncodedSsTable, SsTableFormat};
 use crate::merge_operator::{MERGE_OPERATOR_OPERANDS, MERGE_OPERATOR_PATH_LABEL};
 use crate::{MergeOperator, MergeOperatorError};
@@ -410,11 +411,11 @@ pub(crate) fn decode_codec_entries(
     Ok(entries)
 }
 
-pub(crate) async fn assert_ranged_db_scan<T: RangeBounds<Bytes>>(
+pub(crate) async fn assert_ranged_db_scan<TT: TableTypes, T: RangeBounds<Bytes>>(
     table: &BTreeMap<Bytes, Bytes>,
     range: T,
     ordering: IterationOrder,
-    iter: &mut DbIterator,
+    iter: &mut DbIteratorImpl<TT>,
 ) {
     let mut expected = table.range(range);
     loop {
@@ -487,8 +488,8 @@ where
     }
 }
 
-pub(crate) async fn seed_database(
-    db: &Db,
+pub(crate) async fn seed_database<TT: TableTypes>(
+    db: &DbImpl<TT>,
     table: &BTreeMap<Bytes, Bytes>,
     wait_for_durability: bool,
 ) -> Result<(), crate::Error> {
@@ -541,8 +542,8 @@ pub(crate) fn build_row_entries(specs: Vec<(Bytes, u64, ValueDeletable)>) -> Vec
 }
 
 /// Writes entries into SSTs, splitting when the accumulated block size exceeds `max_sst_size`.
-pub(crate) async fn write_ssts(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn write_ssts<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     entries: &[RowEntry],
     max_sst_size: usize,
 ) -> Vec<SsTableHandle> {
@@ -576,8 +577,8 @@ pub(crate) async fn write_ssts(
 }
 
 /// Builds SortedRun inputs from nested entry sets, writing each set as one or more SSTs.
-pub(crate) async fn build_sorted_runs(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn build_sorted_runs<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     sr_entry_sets: &[Vec<Vec<RowEntry>>],
     max_sst_size: usize,
 ) -> Vec<SortedRun> {
@@ -1427,7 +1428,6 @@ impl ObjectStore for GatedObjectStore {
 
 pub(crate) struct IdentityBlockTransformer;
 
-#[async_trait]
 impl crate::format::sst::BlockTransformer for IdentityBlockTransformer {
     async fn encode(&self, data: Bytes) -> Result<Bytes, crate::Error> {
         Ok(data)

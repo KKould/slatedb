@@ -1,24 +1,31 @@
+use crate::db_iter::DbIteratorImpl;
+use crate::tablestore::{DefaultTables, TableTypes};
 use bytes::Bytes;
 use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::bytes_range::{ByteRangeBounds, BytesRange};
 use crate::config::{ReadOptions, ScanOptions};
-use crate::db_iter::DbIterator;
 use crate::types::KeyValue;
 
 use crate::db::DbInner;
 use crate::reader::ScanContext;
 use crate::DbReadOps;
 
-pub struct DbSnapshot {
+/// A snapshot of a [`crate::Db`]. The methods are on [`DbSnapshotImpl`].
+pub type DbSnapshot<
+    C = crate::db_cache::DefaultDbCache,
+    B = crate::format::sst::NoBlockTransformer,
+> = DbSnapshotImpl<crate::tablestore::Tables<crate::db_cache::DbCacheWrapper<C>, B>>;
+
+pub struct DbSnapshotImpl<TT: TableTypes = DefaultTables> {
     snapshot_id: Uuid,
     started_seq: u64,
-    db_inner: Arc<DbInner>,
+    db_inner: Arc<DbInner<TT>>,
 }
 
-impl DbSnapshot {
-    pub(crate) fn new(db_inner: Arc<DbInner>, seq: Option<u64>) -> Arc<Self> {
+impl<TT: TableTypes> DbSnapshotImpl<TT> {
+    pub(crate) fn new(db_inner: Arc<DbInner<TT>>, seq: Option<u64>) -> Arc<Self> {
         let (snapshot_id, started_seq) = db_inner.snapshot_manager.new_snapshot(seq);
 
         Arc::new(Self {
@@ -96,7 +103,7 @@ impl DbSnapshot {
     ///
     /// ## Returns
     /// - `Result<DbIterator, SlateDBError>`: An iterator with the results of the scan
-    pub async fn scan<T>(&self, range: T) -> Result<DbIterator, crate::Error>
+    pub async fn scan<T>(&self, range: T) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -115,7 +122,7 @@ impl DbSnapshot {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -144,7 +151,7 @@ impl DbSnapshot {
         &self,
         prefix: P,
         subrange: T,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -170,7 +177,7 @@ impl DbSnapshot {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -185,7 +192,7 @@ impl DbSnapshot {
         range: BytesRange,
         options: &ScanOptions,
         prefix: Option<Bytes>,
-    ) -> Result<DbIterator, crate::Error> {
+    ) -> Result<DbIteratorImpl<TT>, crate::Error> {
         self.db_inner.check_closed()?;
         let db_state = self.db_inner.state.read().view();
         self.db_inner
@@ -205,13 +212,15 @@ impl DbSnapshot {
     }
 }
 
-impl DbReadOps for DbSnapshot {
+impl<TT: TableTypes> DbReadOps for DbSnapshotImpl<TT> {
+    type Tables = TT;
+
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
         options: &ReadOptions,
     ) -> Result<Option<Bytes>, crate::Error> {
-        DbSnapshot::get_with_options(self, key, options).await
+        DbSnapshotImpl::get_with_options(self, key, options).await
     }
 
     async fn get_key_value_with_options<K: AsRef<[u8]> + Send>(
@@ -219,18 +228,18 @@ impl DbReadOps for DbSnapshot {
         key: K,
         options: &ReadOptions,
     ) -> Result<Option<KeyValue>, crate::Error> {
-        DbSnapshot::get_key_value_with_options(self, key, options).await
+        DbSnapshotImpl::get_key_value_with_options(self, key, options).await
     }
 
     async fn scan_with_options<T>(
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
-        DbSnapshot::scan_with_options(self, range, options).await
+        DbSnapshotImpl::scan_with_options(self, range, options).await
     }
 
     async fn scan_prefix_with_options<P, T>(
@@ -238,16 +247,16 @@ impl DbReadOps for DbSnapshot {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
     {
-        DbSnapshot::scan_prefix_with_options(self, prefix, subrange, options).await
+        DbSnapshotImpl::scan_prefix_with_options(self, prefix, subrange, options).await
     }
 }
 
-impl Drop for DbSnapshot {
+impl<TT: TableTypes> Drop for DbSnapshotImpl<TT> {
     fn drop(&mut self) {
         self.db_inner
             .snapshot_manager
@@ -257,6 +266,7 @@ impl Drop for DbSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::DbImpl;
     use rstest::rstest;
 
     use super::*;
@@ -290,7 +300,7 @@ mod tests {
         expected_db_results: Option<Vec<(&'static str, &'static str)>>,
     }
 
-    async fn create_test_db() -> Db {
+    async fn create_test_db() -> DbImpl {
         let object_store = Arc::new(InMemory::new());
         let config = Settings {
             flush_interval: Some(Duration::from_millis(100)),

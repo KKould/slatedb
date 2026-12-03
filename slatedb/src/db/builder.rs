@@ -101,6 +101,8 @@
 //! }
 //! ```
 //!
+use crate::db::{Db, DbImpl};
+use crate::db_reader::{DbReader, DbReaderImpl};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
@@ -134,17 +136,17 @@ use crate::config::DbReaderOptions;
 use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
 use crate::config::{EpochClaim, Settings, SstBlockSize};
-use crate::db::Db;
 use crate::db::DbInner;
-use crate::db_cache::SplitCache;
-use crate::db_cache::{DbCache, DbCacheAndScope, DbCacheWrapper, UnownedDbCache};
-use crate::db_reader::{DbReader, DbReaderMode};
+use crate::db_cache::{DbCache, DbCacheAndScope, DbCacheWrapper, DefaultDbCache, NoDbCache};
+use crate::db_reader::DbReaderMode;
 use crate::db_status::{ClosedResultWriter, DbStatusManager};
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::error::SlateDBError;
 use crate::fence::{WriterFenceResult, WriterFencer};
 use crate::filter_policy::{BloomFilterPolicy, FilterPolicy};
-use crate::format::sst::{validate_block_alignment, BlockTransformer, SsTableFormat};
+use crate::format::sst::{
+    validate_block_alignment, BlockTransformer, NoBlockTransformer, SsTableFormat,
+};
 use crate::garbage_collector::GC_TASK_NAME;
 use crate::garbage_collector::{GarbageCollector, GcFilter, NoGcFilter};
 use crate::instrumented_object_store::{InstrumentedObjectStore, ObjectStoreComponent};
@@ -154,7 +156,7 @@ use crate::memtable_flusher::MemtableFlusher;
 use crate::merge_operator::MergeOperatorType;
 use crate::paths::PathResolver;
 use crate::retrying_object_store::RetryingObjectStore;
-use crate::tablestore::{TableStore, TableStoreKind};
+use crate::tablestore::{TableStore, TableStoreKind, TableTypes, Tables};
 use crate::utils::ObjectStoreType;
 use crate::utils::SafeSender;
 use crate::utils::WatchableOnceCell;
@@ -181,12 +183,14 @@ pub struct DbBuilder<
     G: GcFilter = NoGcFilter,
     WG: WalGc = wal::NoCustomWal,
     F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+    B: BlockTransformer = NoBlockTransformer,
+    C: DbCache = DefaultDbCache,
 > {
     path: P,
     settings: Settings,
     main_object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
-    db_cache: Option<DbCacheAndScope>,
+    db_cache: Option<DbCacheAndScope<C>>,
     block_cache_policy: BlockCachePolicy,
     system_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
@@ -198,7 +202,7 @@ pub struct DbBuilder<
     sst_block_size: Option<SstBlockSize>,
     sst_block_alignment: bool,
     merge_operator: Option<MergeOperatorType>,
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     metrics_recorder: Arc<dyn MetricsRecorder>,
     segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
@@ -241,8 +245,15 @@ impl<P: Into<Path>> DbBuilder<P> {
     }
 }
 
-impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFilterSupplier>
-    DbBuilder<P, W, G, WG, F>
+impl<
+        P: Into<Path>,
+        W: wal::WriterInit,
+        G: GcFilter,
+        WG: WalGc,
+        F: CompactionFilterSupplier,
+        B: BlockTransformer,
+        C: DbCache,
+    > DbBuilder<P, W, G, WG, F, B, C>
 {
     /// Sets how the writer claims its epoch when it opens the database.
     ///
@@ -297,7 +308,7 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
     pub fn with_wal_writer<W2: wal::WriterInit>(
         self,
         wal_writer_init: W2,
-    ) -> DbBuilder<P, W2, G, WG, F> {
+    ) -> DbBuilder<P, W2, G, WG, F, B, C> {
         DbBuilder {
             path: self.path,
             settings: self.settings,
@@ -336,14 +347,55 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
     /// `db_cache_id` isolates this database's entries from any other `Db`/`DbReader` sharing
     /// the same cache. Each database should have its own unique `db_cache_id`. The ID can be
     /// reused by the database when it's re-opened to recover any persisted cache data.
-    pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
-        // Wrap so Db::close()/DbReader::close() can't close a cache the
-        // caller owns and may be sharing with other instances.
-        self.db_cache = Some(DbCacheAndScope::new(
-            Arc::new(UnownedDbCache::new(db_cache)),
-            db_cache_id,
-        ));
-        self
+    pub fn with_db_cache<C2: DbCache>(
+        self,
+        db_cache: Arc<C2>,
+        db_cache_id: u64,
+    ) -> DbBuilder<P, W, G, WG, F, B, C2> {
+        // The caller owns the cache, so Db::close() does not close it.
+        self.replace_db_cache(Some(DbCacheAndScope::new(db_cache, db_cache_id, false)))
+    }
+
+    /// Changes the cache type with `f`. `f` runs only if a cache is set. The
+    /// `db_cache_id` and the cache ownership do not change.
+    pub fn map_db_cache<C2: DbCache>(
+        mut self,
+        f: impl FnOnce(Arc<C>) -> Arc<C2>,
+    ) -> DbBuilder<P, W, G, WG, F, B, C2> {
+        let db_cache = self.db_cache.take().map(|db_cache| {
+            DbCacheAndScope::new(f(db_cache.cache), db_cache.db_cache_id, db_cache.owned)
+        });
+        self.replace_db_cache(db_cache)
+    }
+
+    fn replace_db_cache<C2: DbCache>(
+        self,
+        db_cache: Option<DbCacheAndScope<C2>>,
+    ) -> DbBuilder<P, W, G, WG, F, B, C2> {
+        DbBuilder {
+            path: self.path,
+            settings: self.settings,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            db_cache,
+            block_cache_policy: self.block_cache_policy,
+            system_clock: self.system_clock,
+            gc_runtime: self.gc_runtime,
+            write_runtime: self.write_runtime,
+            compactor_builder: self.compactor_builder,
+            gc_builder: self.gc_builder,
+            fp_registry: self.fp_registry,
+            seed: self.seed,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            metrics_recorder: self.metrics_recorder,
+            segment_extractor: self.segment_extractor,
+            wal_writer_init: self.wal_writer_init,
+            epoch_claim: self.epoch_claim,
+        }
     }
 
     /// Disables the sst block/metadata cache
@@ -395,7 +447,7 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
     pub fn with_compactor_builder<F2: CompactionFilterSupplier>(
         self,
         compactor_builder: CompactorBuilder<P, F2>,
-    ) -> DbBuilder<P, W, G, WG, F2> {
+    ) -> DbBuilder<P, W, G, WG, F2, B, C> {
         DbBuilder {
             path: self.path,
             settings: self.settings,
@@ -431,7 +483,7 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
     pub fn with_gc_builder<G2: GcFilter, WG2: WalGc>(
         self,
         gc_builder: GarbageCollectorBuilder<P, G2, WG2>,
-    ) -> DbBuilder<P, W, G2, WG2, F> {
+    ) -> DbBuilder<P, W, G2, WG2, F, B, C> {
         DbBuilder {
             path: self.path,
             settings: self.settings,
@@ -553,9 +605,50 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
     /// # Returns
     ///
     /// The builder instance for chaining.
-    pub fn with_block_transformer(mut self, block_transformer: Arc<dyn BlockTransformer>) -> Self {
-        self.block_transformer = Some(block_transformer);
-        self
+    pub fn with_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Arc<B2>,
+    ) -> DbBuilder<P, W, G, WG, F, B2, C> {
+        self.replace_block_transformer(Some(block_transformer))
+    }
+
+    /// Changes the block transformer type with `f`. `f` runs only if a transformer is set.
+    pub fn map_block_transformer<B2: BlockTransformer>(
+        mut self,
+        f: impl FnOnce(Arc<B>) -> Arc<B2>,
+    ) -> DbBuilder<P, W, G, WG, F, B2, C> {
+        let block_transformer = self.block_transformer.take().map(f);
+        self.replace_block_transformer(block_transformer)
+    }
+
+    fn replace_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Option<Arc<B2>>,
+    ) -> DbBuilder<P, W, G, WG, F, B2, C> {
+        DbBuilder {
+            path: self.path,
+            settings: self.settings,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            db_cache: self.db_cache,
+            block_cache_policy: self.block_cache_policy,
+            system_clock: self.system_clock,
+            gc_runtime: self.gc_runtime,
+            write_runtime: self.write_runtime,
+            compactor_builder: self.compactor_builder,
+            gc_builder: self.gc_builder,
+            fp_registry: self.fp_registry,
+            seed: self.seed,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            merge_operator: self.merge_operator,
+            block_transformer,
+            filter_policies: self.filter_policies,
+            metrics_recorder: self.metrics_recorder,
+            segment_extractor: self.segment_extractor,
+            wal_writer_init: self.wal_writer_init,
+            epoch_claim: self.epoch_claim,
+        }
     }
 
     /// Sets the filter policies used for SST filter construction and evaluation.
@@ -578,7 +671,7 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
     }
 
     /// Builds and opens the database.
-    pub async fn build(self) -> Result<Db, crate::Error> {
+    pub async fn build(self) -> Result<Db<C, B>, crate::Error> {
         self.settings.validate()?;
         validate_block_alignment(self.sst_block_alignment, self.settings.compression_codec)?;
 
@@ -658,7 +751,7 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
             block_alignment: self.sst_block_alignment,
             block_transformer: self.block_transformer.clone(),
             block_format,
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
 
         // Setup the manifest store and load latest manifest
@@ -699,12 +792,15 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
         // Create path resolver and table store
         let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let db_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(DbCacheWrapper::new(
-                db_cache.cache.clone(),
-                &recorder,
-                system_clock.clone(),
-                db_cache.db_cache_id,
-            )) as Arc<dyn DbCache>
+            Arc::new(
+                DbCacheWrapper::new(
+                    db_cache.cache.clone(),
+                    &recorder,
+                    system_clock.clone(),
+                    db_cache.db_cache_id,
+                )
+                .with_owned(db_cache.owned),
+            )
         });
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_main_object_store.clone(),
@@ -767,20 +863,21 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
             replay_iterator,
             mut wal_writer,
         } = fencer.fence(stored_manifest, self.epoch_claim).await?;
-        let (wal_writer, wal_observer) = if DbInner::wal_enabled_in_options(&self.settings) {
-            let wal_observer = wal_writer.observer();
-            (Some(wal_writer), wal_observer)
-        } else {
-            wal_writer.close().await.map_err(SlateDBError::from)?;
-            let Err(final_status) = wal_writer.status() else {
-                return Err(crate::Error::internal(
-                    "closed wal writer did not return terminal status".to_string(),
-                ));
+        let (wal_writer, wal_observer) =
+            if DbInner::<Tables>::wal_enabled_in_options(&self.settings) {
+                let wal_observer = wal_writer.observer();
+                (Some(wal_writer), wal_observer)
+            } else {
+                wal_writer.close().await.map_err(SlateDBError::from)?;
+                let Err(final_status) = wal_writer.status() else {
+                    return Err(crate::Error::internal(
+                        "closed wal writer did not return terminal status".to_string(),
+                    ));
+                };
+                let wal_observer =
+                    Box::new(DisabledWalObserver::new(final_status)) as Box<dyn WalObserver>;
+                (None, wal_observer)
             };
-            let wal_observer =
-                Box::new(DisabledWalObserver::new(final_status)) as Box<dyn WalObserver>;
-            (None, wal_observer)
-        };
 
         let manifest_dirty = manifest.prepare_dirty()?;
         status_manager.report_fence_manifest(
@@ -908,9 +1005,10 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
                 ObjectStoreComponent::Gc,
                 ObjectStoreType::Main,
             );
-            let gc_table_store = Arc::new(TableStore::new_with_fp_registry(
+            // GC only lists and deletes SSTs, so it needs no cache and no transformer.
+            let gc_table_store = Arc::new(TableStore::<Tables>::new_with_fp_registry(
                 gc_object_store.clone(),
-                sst_format.clone(),
+                sst_format.without_block_transformer(),
                 path_resolver.clone(),
                 self.fp_registry.clone(),
                 None,
@@ -921,7 +1019,7 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
                 retrying_wal_object_store
                     .clone()
                     .unwrap_or_else(|| gc_object_store.clone()),
-                sst_format.clone(),
+                sst_format.without_block_transformer(),
                 path_resolver.clone(),
                 self.fp_registry.clone(),
                 TableStoreKind::GC,
@@ -960,7 +1058,7 @@ impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFil
         inner.replay_wal(replay_iterator).await?;
 
         // Create and return the Db instance
-        Ok(Db {
+        Ok(DbImpl {
             inner,
             task_executor,
         })
@@ -974,6 +1072,7 @@ pub struct AdminBuilder<
     P: Into<Path>,
     A: WalAdmin = wal::NoCustomWal,
     F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+    B: BlockTransformer = NoBlockTransformer,
 > {
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
@@ -985,7 +1084,7 @@ pub struct AdminBuilder<
     object_store_max_retries: Option<u32>,
     compaction_filter_supplier: Option<Arc<F>>,
     merge_operator: Option<MergeOperatorType>,
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
 }
 
 impl<P: Into<Path>> AdminBuilder<P> {
@@ -1007,7 +1106,9 @@ impl<P: Into<Path>> AdminBuilder<P> {
     }
 }
 
-impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier> AdminBuilder<P, A, F> {
+impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier, B: BlockTransformer>
+    AdminBuilder<P, A, F, B>
+{
     /// Sets the metrics recorder for admin requests and delegated maintenance tasks.
     ///
     /// Direct requests use the `admin` component label. GC and compactor requests
@@ -1035,7 +1136,7 @@ impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier> AdminBuilder<P, A,
 
     /// Sets the WAL admin API implementation to use for admin operations like db deletion
     /// and cloning. Users should set this if using a custom WAL implementation.
-    pub fn with_wal_admin<A2: WalAdmin>(self, wal_admin: Arc<A2>) -> AdminBuilder<P, A2, F> {
+    pub fn with_wal_admin<A2: WalAdmin>(self, wal_admin: Arc<A2>) -> AdminBuilder<P, A2, F, B> {
         AdminBuilder {
             path: self.path,
             main_object_store: self.main_object_store,
@@ -1073,7 +1174,7 @@ impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier> AdminBuilder<P, A,
     pub fn with_compaction_filter_supplier<F2: CompactionFilterSupplier>(
         self,
         supplier: Arc<F2>,
-    ) -> AdminBuilder<P, A, F2> {
+    ) -> AdminBuilder<P, A, F2, B> {
         AdminBuilder {
             path: self.path,
             main_object_store: self.main_object_store,
@@ -1097,13 +1198,27 @@ impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier> AdminBuilder<P, A,
 
     /// Sets the block transformer the database's SSTs are written with, so the
     /// compactor and compaction worker this admin runs can read and rewrite them.
-    pub fn with_block_transformer(mut self, block_transformer: Arc<dyn BlockTransformer>) -> Self {
-        self.block_transformer = Some(block_transformer);
-        self
+    pub fn with_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Arc<B2>,
+    ) -> AdminBuilder<P, A, F, B2> {
+        AdminBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            wal_admin: self.wal_admin,
+            system_clock: self.system_clock,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            object_store_max_retries: self.object_store_max_retries,
+            compaction_filter_supplier: self.compaction_filter_supplier,
+            merge_operator: self.merge_operator,
+            block_transformer: Some(block_transformer),
+        }
     }
 
     /// Builds and returns an Admin instance.
-    pub fn build(self) -> Admin<A, F> {
+    pub fn build(self) -> Admin<A, F, B> {
         // Keep raw stores for delegated tasks, which add their own wrappers.
         let recorder =
             MetricsRecorderHelper::new(self.metrics_recorder.clone(), Default::default());
@@ -1387,8 +1502,11 @@ pub(crate) struct CompactorHandlers {
 /// Builder for creating new Compactor instances.
 ///
 /// This provides a fluent API for configuring a Compactor object.
-pub struct CompactorBuilder<P: Into<Path>, F: CompactionFilterSupplier = NoCompactionFilterSupplier>
-{
+pub struct CompactorBuilder<
+    P: Into<Path>,
+    F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+    B: BlockTransformer = NoBlockTransformer,
+> {
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
     compaction_runtime: Handle,
@@ -1401,7 +1519,7 @@ pub struct CompactorBuilder<P: Into<Path>, F: CompactionFilterSupplier = NoCompa
     closed_result: Arc<dyn ClosedResultWriter>,
     merge_operator: Option<MergeOperatorType>,
     fp_registry: Arc<FailPointRegistry>,
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     sst_block_size: Option<SstBlockSize>,
     sst_block_alignment: bool,
@@ -1415,7 +1533,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     }
 }
 
-impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
+impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer> CompactorBuilder<P, F, B> {
     /// Creates a builder with the parameter types of this builder.
     pub(crate) fn new_generic(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
@@ -1439,7 +1557,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
         }
     }
 
-    pub fn into_path_builder(self) -> CompactorBuilder<Path, F> {
+    pub fn into_path_builder(self) -> CompactorBuilder<Path, F, B> {
         CompactorBuilder {
             path: self.path.into(),
             main_object_store: self.main_object_store,
@@ -1524,9 +1642,34 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
     }
 
     /// Sets the block transformer to use for the compactor.
-    pub fn with_block_transformer(mut self, block_transformer: Arc<dyn BlockTransformer>) -> Self {
+    pub fn with_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Arc<B2>,
+    ) -> CompactorBuilder<P, F, B2> {
+        CompactorBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            compaction_runtime: self.compaction_runtime,
+            options: self.options,
+            scheduler_supplier: self.scheduler_supplier,
+            expected_epoch: self.expected_epoch,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            closed_result: self.closed_result,
+            merge_operator: self.merge_operator,
+            fp_registry: self.fp_registry,
+            block_transformer: Some(block_transformer),
+            filter_policies: self.filter_policies,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            compaction_filter_supplier: self.compaction_filter_supplier,
+        }
+    }
+
+    /// Sets `block_transformer` without changing the builder type.
+    pub(crate) fn set_block_transformer(&mut self, block_transformer: Arc<B>) {
         self.block_transformer = Some(block_transformer);
-        self
     }
 
     /// Sets the filter policies used when the compactor rewrites SSTs.
@@ -1563,7 +1706,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
     pub fn with_compaction_filter_supplier<F2: CompactionFilterSupplier>(
         self,
         supplier: Arc<F2>,
-    ) -> CompactorBuilder<P, F2> {
+    ) -> CompactorBuilder<P, F2, B> {
         CompactorBuilder {
             path: self.path,
             main_object_store: self.main_object_store,
@@ -1610,7 +1753,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
     }
 
     /// Builds and returns a Compactor instance.
-    pub fn build(self) -> Compactor<F> {
+    pub fn build(self) -> Compactor<F, B> {
         let path: Path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -1638,7 +1781,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
             block_transformer: self.block_transformer.clone(),
             block_size: self.sst_block_size.unwrap_or_default().as_bytes(),
             block_alignment: self.sst_block_alignment,
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
 
         let scheduler_supplier = self
@@ -1671,9 +1814,9 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
     /// The embedded worker handler is present when [`CompactorOptions::worker`] is `Some`.
     /// Each handler and its receiver must be registered with the task executor in
     /// DbBuilder::build.
-    pub(crate) async fn build_handler(
+    pub(crate) async fn build_handler<TT: TableTypes>(
         self,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
     ) -> Result<CompactorHandlers, SlateDBError> {
@@ -1732,6 +1875,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
 pub struct CompactionWorkerBuilder<
     P: Into<Path>,
     F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+    B: BlockTransformer = NoBlockTransformer,
 > {
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
@@ -1742,7 +1886,7 @@ pub struct CompactionWorkerBuilder<
     system_clock: Arc<dyn SystemClock>,
     merge_operator: Option<MergeOperatorType>,
     fp_registry: Arc<FailPointRegistry>,
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     sst_block_size: Option<SstBlockSize>,
     sst_block_alignment: bool,
@@ -1755,7 +1899,9 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
     }
 }
 
-impl<P: Into<Path>, F: CompactionFilterSupplier> CompactionWorkerBuilder<P, F> {
+impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer>
+    CompactionWorkerBuilder<P, F, B>
+{
     /// Creates a builder with the parameter types of this builder.
     pub(crate) fn new_generic(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
@@ -1813,9 +1959,31 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactionWorkerBuilder<P, F> {
     /// Without it the worker reads and writes SST blocks untransformed, so a DB
     /// configured with a transformer (e.g. encryption) cannot offload compaction
     /// to standalone workers.
-    pub fn with_block_transformer(mut self, block_transformer: Arc<dyn BlockTransformer>) -> Self {
+    pub fn with_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Arc<B2>,
+    ) -> CompactionWorkerBuilder<P, F, B2> {
+        CompactionWorkerBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            worker_runtime: self.worker_runtime,
+            options: self.options,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            merge_operator: self.merge_operator,
+            fp_registry: self.fp_registry,
+            block_transformer: Some(block_transformer),
+            filter_policies: self.filter_policies,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            compaction_filter_supplier: self.compaction_filter_supplier,
+        }
+    }
+
+    /// Sets `block_transformer` without changing the builder type.
+    pub(crate) fn set_block_transformer(&mut self, block_transformer: Arc<B>) {
         self.block_transformer = Some(block_transformer);
-        self
     }
 
     /// Sets the filter policies the worker uses when it rewrites SSTs.
@@ -1854,7 +2022,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactionWorkerBuilder<P, F> {
     pub fn with_compaction_filter_supplier<F2: CompactionFilterSupplier>(
         self,
         supplier: Arc<F2>,
-    ) -> CompactionWorkerBuilder<P, F2> {
+    ) -> CompactionWorkerBuilder<P, F2, B> {
         CompactionWorkerBuilder {
             path: self.path,
             main_object_store: self.main_object_store,
@@ -1914,7 +2082,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactionWorkerBuilder<P, F> {
                 None => HashMap::new(),
             };
         let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
-        let table_store = Arc::new(TableStore::new_with_fp_registry(
+        let table_store = Arc::new(TableStore::<Tables<NoDbCache, B>>::new_with_fp_registry(
             retrying_main_object_store,
             SsTableFormat {
                 filter_policies: self.filter_policies.clone(),
@@ -1923,7 +2091,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactionWorkerBuilder<P, F> {
                 min_filter_keys: self.options.min_filter_keys,
                 compression_codec: self.options.compression_codec,
                 block_alignment: self.sst_block_alignment,
-                ..SsTableFormat::default()
+                ..SsTableFormat::with_defaults()
             },
             path_resolver,
             self.fp_registry.clone(),
@@ -2017,15 +2185,20 @@ impl<P: Into<Path>, F: CompactionFilterSupplier> CompactionWorkerBuilder<P, F> {
 ///     Ok(())
 /// }
 /// ```
-pub struct DbReaderBuilder<P: Into<Path>, R: wal::WalReader = wal::NoCustomWal> {
+pub struct DbReaderBuilder<
+    P: Into<Path>,
+    R: wal::WalReader = wal::NoCustomWal,
+    B: BlockTransformer = NoBlockTransformer,
+    C: DbCache = DefaultDbCache,
+> {
     path: P,
     object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     wal_reader: Option<Arc<R>>,
-    db_cache: Option<DbCacheAndScope>,
+    db_cache: Option<DbCacheAndScope<C>>,
     mode: DbReaderMode,
     merge_operator: Option<MergeOperatorType>,
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
     options: DbReaderOptions,
@@ -2056,7 +2229,9 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     }
 }
 
-impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
+impl<P: Into<Path>, R: wal::WalReader, B: BlockTransformer, C: DbCache>
+    DbReaderBuilder<P, R, B, C>
+{
     /// Sets how the reader chooses and refreshes database state.
     pub fn with_reader_mode(mut self, mode: DbReaderMode) -> Self {
         self.mode = mode;
@@ -2075,7 +2250,7 @@ impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
     pub fn with_wal_reader<R2: wal::WalReader>(
         self,
         wal_reader: Arc<R2>,
-    ) -> DbReaderBuilder<P, R2> {
+    ) -> DbReaderBuilder<P, R2, B, C> {
         DbReaderBuilder {
             path: self.path,
             object_store: self.object_store,
@@ -2131,14 +2306,47 @@ impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
     /// `db_cache_id` isolates this reader's entries from any other `Db`/`DbReader` sharing
     /// the same cache. Pass the same id as the `Db` it's reading, or the same ID as a prior open
     /// of this same reader, to share/recover persisted entries.
-    pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
-        // Wrap so Db::close()/DbReader::close() can't close a cache the
-        // caller owns and may be sharing with other instances.
-        self.db_cache = Some(DbCacheAndScope::new(
-            Arc::new(UnownedDbCache::new(db_cache)),
-            db_cache_id,
-        ));
-        self
+    pub fn with_db_cache<C2: DbCache>(
+        self,
+        db_cache: Arc<C2>,
+        db_cache_id: u64,
+    ) -> DbReaderBuilder<P, R, B, C2> {
+        // The caller owns the cache, so DbReader::close() does not close it.
+        self.replace_db_cache(Some(DbCacheAndScope::new(db_cache, db_cache_id, false)))
+    }
+
+    /// Changes the cache type with `f`. `f` runs only if a cache is set. The
+    /// `db_cache_id` and the cache ownership do not change.
+    pub fn map_db_cache<C2: DbCache>(
+        mut self,
+        f: impl FnOnce(Arc<C>) -> Arc<C2>,
+    ) -> DbReaderBuilder<P, R, B, C2> {
+        let db_cache = self.db_cache.take().map(|db_cache| {
+            DbCacheAndScope::new(f(db_cache.cache), db_cache.db_cache_id, db_cache.owned)
+        });
+        self.replace_db_cache(db_cache)
+    }
+
+    fn replace_db_cache<C2: DbCache>(
+        self,
+        db_cache: Option<DbCacheAndScope<C2>>,
+    ) -> DbReaderBuilder<P, R, B, C2> {
+        DbReaderBuilder {
+            path: self.path,
+            object_store: self.object_store,
+            wal_object_store: self.wal_object_store,
+            wal_reader: self.wal_reader,
+            db_cache,
+            mode: self.mode,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            segment_extractor: self.segment_extractor,
+            options: self.options,
+            system_clock: self.system_clock,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+        }
     }
 
     /// Disables the sst block/metadata cache
@@ -2183,9 +2391,42 @@ impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
     /// # Returns
     ///
     /// The builder instance for chaining.
-    pub fn with_block_transformer(mut self, block_transformer: Arc<dyn BlockTransformer>) -> Self {
-        self.block_transformer = Some(block_transformer);
-        self
+    pub fn with_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Arc<B2>,
+    ) -> DbReaderBuilder<P, R, B2, C> {
+        self.replace_block_transformer(Some(block_transformer))
+    }
+
+    /// Changes the block transformer type with `f`. `f` runs only if a transformer is set.
+    pub fn map_block_transformer<B2: BlockTransformer>(
+        mut self,
+        f: impl FnOnce(Arc<B>) -> Arc<B2>,
+    ) -> DbReaderBuilder<P, R, B2, C> {
+        let block_transformer = self.block_transformer.take().map(f);
+        self.replace_block_transformer(block_transformer)
+    }
+
+    fn replace_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Option<Arc<B2>>,
+    ) -> DbReaderBuilder<P, R, B2, C> {
+        DbReaderBuilder {
+            path: self.path,
+            object_store: self.object_store,
+            wal_object_store: self.wal_object_store,
+            wal_reader: self.wal_reader,
+            db_cache: self.db_cache,
+            mode: self.mode,
+            merge_operator: self.merge_operator,
+            block_transformer,
+            filter_policies: self.filter_policies,
+            segment_extractor: self.segment_extractor,
+            options: self.options,
+            system_clock: self.system_clock,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+        }
     }
 
     /// Sets the filter policies used when decoding SST filter blocks.
@@ -2202,7 +2443,7 @@ impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
     }
 
     /// Builds and returns a DbReader instance.
-    pub async fn build(self) -> Result<DbReader<R>, crate::Error> {
+    pub async fn build(self) -> Result<DbReader<C, B, R>, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -2266,18 +2507,21 @@ impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
         };
 
         let wrapped_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(DbCacheWrapper::new(
-                db_cache.cache.clone(),
-                &recorder,
-                self.system_clock.clone(),
-                db_cache.db_cache_id,
-            )) as Arc<dyn DbCache>
+            Arc::new(
+                DbCacheWrapper::new(
+                    db_cache.cache.clone(),
+                    &recorder,
+                    self.system_clock.clone(),
+                    db_cache.db_cache_id,
+                )
+                .with_owned(db_cache.owned),
+            )
         });
 
         let sst_format = SsTableFormat {
             filter_policies: self.filter_policies,
             block_transformer: self.block_transformer,
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
         let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
         let fp_registry = Arc::new(FailPointRegistry::new());
@@ -2298,7 +2542,7 @@ impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
             TableStoreKind::Reader,
         ));
 
-        DbReader::open_internal(
+        DbReaderImpl::open_internal(
             manifest_store,
             table_store,
             wal_store,
@@ -2320,16 +2564,12 @@ fn default_filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
     vec![Arc::new(BloomFilterPolicy::new(10))]
 }
 
-fn default_db_cache() -> Option<DbCacheAndScope> {
-    let block_cache = default_block_cache();
-    let meta_cache = default_meta_cache();
-    let cache = Arc::new(
-        SplitCache::new()
-            .with_block_cache(block_cache)
-            .with_meta_cache(meta_cache)
-            .build(),
-    ) as Arc<dyn DbCache>;
-    Some(DbCacheAndScope::new(cache, 0))
+fn default_db_cache() -> Option<DbCacheAndScope<DefaultDbCache>> {
+    Some(DbCacheAndScope::new(
+        Arc::new(DefaultDbCache::new()),
+        0,
+        true,
+    ))
 }
 
 /// Specifies the source database and checkpoint for a clone operation.
@@ -2558,54 +2798,6 @@ fn instrumented_retrying_object_store(
         system_clock,
         max_retries,
     ))
-}
-
-#[allow(unreachable_code)]
-pub(crate) fn default_block_cache() -> Option<Arc<dyn DbCache>> {
-    #[cfg(feature = "foyer")]
-    {
-        return Some(Arc::new(crate::db_cache::foyer::FoyerCache::new_with_opts(
-            crate::db_cache::foyer::FoyerCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_BLOCK_CACHE_CAPACITY,
-                ..Default::default()
-            },
-        )));
-    }
-    #[cfg(feature = "moka")]
-    {
-        return Some(Arc::new(crate::db_cache::moka::MokaCache::new_with_opts(
-            crate::db_cache::moka::MokaCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_BLOCK_CACHE_CAPACITY,
-                time_to_live: None,
-                time_to_idle: None,
-            },
-        )));
-    }
-    None
-}
-
-#[allow(unreachable_code)]
-pub(crate) fn default_meta_cache() -> Option<Arc<dyn DbCache>> {
-    #[cfg(feature = "foyer")]
-    {
-        return Some(Arc::new(crate::db_cache::foyer::FoyerCache::new_with_opts(
-            crate::db_cache::foyer::FoyerCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_META_CACHE_CAPACITY,
-                ..Default::default()
-            },
-        )));
-    }
-    #[cfg(feature = "moka")]
-    {
-        return Some(Arc::new(crate::db_cache::moka::MokaCache::new_with_opts(
-            crate::db_cache::moka::MokaCacheOptions {
-                max_capacity: crate::db_cache::DEFAULT_META_CACHE_CAPACITY,
-                time_to_live: None,
-                time_to_idle: None,
-            },
-        )));
-    }
-    None
 }
 
 #[cfg(test)]

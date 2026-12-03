@@ -9,6 +9,7 @@
 //! `ApproximateKeyAnchors` and `GenSubcompactionBoundaries` in RocksDB's
 //! `db/compaction/compaction_job.cc`.
 
+use crate::tablestore::TableTypes;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 use std::sync::Arc;
@@ -122,8 +123,8 @@ const MAX_PLANNING_INDEX_READS: usize = 64;
 ///   the entire key space. A single unbounded range means the compaction should
 ///   run unsplit (subcompactions disabled, inputs too small, or no usable split
 ///   point).
-pub(crate) async fn plan_subcompaction_ranges(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn plan_subcompaction_ranges<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     sst_views: &[SsTableView],
     sorted_runs: &[SortedRun],
     segment: &Bytes,
@@ -135,7 +136,7 @@ pub(crate) async fn plan_subcompaction_ranges(
     }
 
     // Collect owned input views up front. Each read future then owns its view
-    // (handle + projection) and an `Arc<TableStore>` clone rather than borrowing
+    // (handle + projection) and an `Arc<TableStore<TT>>` clone rather than borrowing
     // the input slices, which keeps the enclosing (spawned) compaction future
     // `Send`. Keeping the full view (not just `view.sst`) lets sampling clip
     // anchors to the view's effective range, so a projected input contributes

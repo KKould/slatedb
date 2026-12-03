@@ -42,7 +42,8 @@ use bytes::Bytes;
 use rand::{Rng, RngExt};
 use rand_xorshift::XorShiftRng;
 use slatedb::config::{PutOptions, WriteOptions};
-use slatedb::Db;
+use slatedb::db_cache::DbCache;
+use slatedb::{BlockTransformer, Db};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -158,7 +159,7 @@ impl KeyGenerator for FixedSetKeyGenerator {
 }
 
 /// The database benchmarker.
-pub struct DbBench {
+pub struct DbBench<C: DbCache, B: BlockTransformer> {
     key_gen_supplier: Box<dyn Fn() -> Box<dyn KeyGenerator>>,
     val_len: usize,
     write_options: WriteOptions,
@@ -168,10 +169,10 @@ pub struct DbBench {
     duration: Option<Duration>,
     put_percentage: u32,
     get_hit_percentage: u32,
-    db: Arc<Db>,
+    db: Arc<Db<C, B>>,
 }
 
-impl DbBench {
+impl<C: DbCache, B: BlockTransformer> DbBench<C, B> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         key_gen_supplier: Box<dyn Fn() -> Box<dyn KeyGenerator>>,
@@ -183,7 +184,7 @@ impl DbBench {
         duration: Option<Duration>,
         put_percentage: u32,
         get_hit_percentage: u32,
-        db: Arc<Db>,
+        db: Arc<Db<C, B>>,
     ) -> Self {
         Self {
             key_gen_supplier,
@@ -229,7 +230,7 @@ impl DbBench {
     }
 }
 
-struct Task {
+struct Task<C: DbCache, B: BlockTransformer> {
     key_generator: Box<dyn KeyGenerator>,
     val_len: usize,
     write_options: WriteOptions,
@@ -239,10 +240,10 @@ struct Task {
     put_percentage: u32,
     get_hit_percentage: u32,
     stats_recorder: Arc<DbStatsRecorder>,
-    db: Arc<Db>,
+    db: Arc<Db<C, B>>,
 }
 
-impl Task {
+impl<C: DbCache, B: BlockTransformer> Task<C, B> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         key_generator: Box<dyn KeyGenerator>,
@@ -254,7 +255,7 @@ impl Task {
         put_percentage: u32,
         get_hit_percentage: u32,
         stats_recorder: Arc<DbStatsRecorder>,
-        db: Arc<Db>,
+        db: Arc<Db<C, B>>,
     ) -> Self {
         Self {
             key_generator,

@@ -1,3 +1,4 @@
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,9 +63,9 @@ impl From<SlateDbWalReaderOptions> for SlateDbWalIteratorOptions {
 ///
 /// Reader options and the system clock use their defaults when they are not
 /// explicitly configured.
-pub struct SlateDbWalReaderBuilder {
+pub struct SlateDbWalReaderBuilder<B: BlockTransformer = NoBlockTransformer> {
     path: Option<Path>,
-    wal_store: Option<Arc<WalTableStore>>,
+    wal_store: Option<Arc<WalTableStore<B>>>,
     object_store: Option<Arc<dyn ObjectStore>>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     manifest_reader: Option<Arc<ManifestReader>>,
@@ -72,7 +73,7 @@ pub struct SlateDbWalReaderBuilder {
     options: SlateDbWalReaderOptions,
 }
 
-impl Default for SlateDbWalReaderBuilder {
+impl<B: BlockTransformer> Default for SlateDbWalReaderBuilder<B> {
     fn default() -> Self {
         Self {
             path: None,
@@ -91,7 +92,9 @@ impl SlateDbWalReaderBuilder {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<B: BlockTransformer> SlateDbWalReaderBuilder<B> {
     /// Sets the root path of the database to read.
     pub fn with_path(mut self, path: Path) -> Self {
         self.path = Some(path);
@@ -99,9 +102,19 @@ impl SlateDbWalReaderBuilder {
     }
 
     /// Sets an existing WAL table store for internal construction.
-    pub(crate) fn with_wal_store(mut self, wal_store: Arc<WalTableStore>) -> Self {
-        self.wal_store = Some(wal_store);
-        self
+    pub(crate) fn with_wal_store<B2: BlockTransformer>(
+        self,
+        wal_store: Arc<WalTableStore<B2>>,
+    ) -> SlateDbWalReaderBuilder<B2> {
+        SlateDbWalReaderBuilder {
+            path: self.path,
+            wal_store: Some(wal_store),
+            object_store: self.object_store,
+            wal_object_store: self.wal_object_store,
+            manifest_reader: self.manifest_reader,
+            system_clock: self.system_clock,
+            options: self.options,
+        }
     }
 
     /// Sets the primary object store used to read the manifest and, by
@@ -145,7 +158,7 @@ impl SlateDbWalReaderBuilder {
     /// Returns an invalid-configuration error when the database path or
     /// primary object store has not been configured. Internal callers may
     /// instead provide both a WAL store and manifest reader.
-    pub fn build(self) -> Result<SlateDbWalReader, crate::Error> {
+    pub fn build(self) -> Result<SlateDbWalReader<B>, crate::Error> {
         let manifest_reader = match self.manifest_reader {
             Some(manifest_reader) => manifest_reader,
             None => {
@@ -174,7 +187,7 @@ impl SlateDbWalReaderBuilder {
                 let object_store = self.wal_object_store.unwrap_or(object_store);
                 Arc::new(WalTableStore::new(
                     object_store,
-                    SsTableFormat::default(),
+                    SsTableFormat::with_defaults(),
                     path.clone(),
                     TableStoreKind::Reader,
                 ))
@@ -189,16 +202,16 @@ impl SlateDbWalReaderBuilder {
     }
 }
 
-pub struct SlateDbWalReader {
-    wal_store: Arc<WalTableStore>,
+pub struct SlateDbWalReader<B: BlockTransformer = NoBlockTransformer> {
+    wal_store: Arc<WalTableStore<B>>,
     manifest_reader: Arc<ManifestReader>,
     system_clock: Arc<dyn SystemClock>,
     options: SlateDbWalReaderOptions,
 }
 
-impl SlateDbWalReader {
+impl<B: BlockTransformer> SlateDbWalReader<B> {
     pub(crate) fn new_with_status_manager(
-        wal_store: Arc<WalTableStore>,
+        wal_store: Arc<WalTableStore<B>>,
         db_status: &DbStatusManager,
         system_clock: Arc<dyn SystemClock>,
         options: SlateDbWalReaderOptions,
@@ -214,13 +227,13 @@ impl SlateDbWalReader {
     }
 }
 
-impl WalReader for SlateDbWalReader {
-    type Iterator = SlateDbWalIterator;
+impl<B: BlockTransformer> WalReader for SlateDbWalReader<B> {
+    type Iterator = SlateDbWalIterator<B>;
 
     async fn iterator(
         &self,
         wal_file_id_range: WalFileRange,
-    ) -> Result<SlateDbWalIterator, WalError> {
+    ) -> Result<SlateDbWalIterator<B>, WalError> {
         let from_wal_id = match wal_file_id_range.0 {
             Bound::Included(wal_id) => wal_id,
             Bound::Excluded(wal_id) => wal_id.checked_add(1).ok_or_else(|| {

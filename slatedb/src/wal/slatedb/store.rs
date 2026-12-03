@@ -1,3 +1,4 @@
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use std::collections::VecDeque;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
@@ -142,19 +143,19 @@ impl WalFileHandle {
 /// WAL object-store operations and deliberately has no `DbCache` integration.
 /// Its object store may be a caching wrapper. WAL calls carry
 /// [`SstType::Wal`] so that the wrapper can apply its WAL policy.
-pub(crate) struct WalTableStore {
+pub(crate) struct WalTableStore<B: BlockTransformer = NoBlockTransformer> {
     object_store: Arc<dyn ObjectStore>,
-    sst_format: SsTableFormat,
+    sst_format: SsTableFormat<B>,
     path_resolver: PathResolver,
     #[allow(dead_code)]
     fp_registry: Arc<FailPointRegistry>,
     kind: TableStoreKind,
 }
 
-impl WalTableStore {
+impl<B: BlockTransformer> WalTableStore<B> {
     pub(crate) fn new<P: Into<Path>>(
         object_store: Arc<dyn ObjectStore>,
-        sst_format: SsTableFormat,
+        sst_format: SsTableFormat<B>,
         root_path: P,
         kind: TableStoreKind,
     ) -> Self {
@@ -169,7 +170,7 @@ impl WalTableStore {
 
     pub(crate) fn new_with_fp_registry(
         object_store: Arc<dyn ObjectStore>,
-        sst_format: SsTableFormat,
+        sst_format: SsTableFormat<B>,
         path_resolver: PathResolver,
         fp_registry: Arc<FailPointRegistry>,
         kind: TableStoreKind,
@@ -183,7 +184,7 @@ impl WalTableStore {
         }
     }
 
-    pub(crate) fn table_builder(&self) -> EncodedWalSsTableBuilder {
+    pub(crate) fn table_builder(&self) -> EncodedWalSsTableBuilder<B> {
         self.sst_format.wal_table_builder()
     }
 
@@ -627,8 +628,10 @@ mod tests {
         );
 
         let value = vec![b'x'; 4096];
-        let mut builder =
-            EncodedWalSsTableBuilder::new(32 * 1024, store.sst_format.sst_codec.clone());
+        let mut builder = EncodedWalSsTableBuilder::<NoBlockTransformer>::new(
+            32 * 1024,
+            store.sst_format.sst_codec.clone(),
+        );
         for seq in 0..300 {
             builder
                 .add(RowEntry::new_value(b"key", &value, seq))
@@ -839,7 +842,7 @@ mod tests {
         #[values(0, 1, 5, 7, 8, 9, 16, 127, 128, 129, 200, 255, 256, 257)] n_above: u64,
     ) {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let store = WalTableStore::new(
+        let store = WalTableStore::<NoBlockTransformer>::new(
             object_store.clone(),
             SsTableFormat::default(),
             Path::from("probe-wal-store"),

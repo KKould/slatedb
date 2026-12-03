@@ -10,12 +10,12 @@ use crate::format::block::{Block, BlockBuilderV1};
 use crate::format::block_v2::BlockBuilderV2;
 use crate::format::row;
 use crate::sst_stats::{BlockStats, SstStats};
-use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use flatbuffers::DefaultAllocator;
 use futures::future::try_join_all;
 use log::warn;
 use std::collections::VecDeque;
+use std::future::Future;
 #[cfg(feature = "zlib")]
 use std::io::Read;
 #[cfg(feature = "zlib")]
@@ -162,7 +162,6 @@ pub(crate) const VERSION_SIZE: usize = SIZEOF_U16;
 /// # Example
 ///
 /// ```
-/// use async_trait::async_trait;
 /// use bytes::Bytes;
 /// use slatedb::{BlockTransformer, Error};
 ///
@@ -170,7 +169,6 @@ pub(crate) const VERSION_SIZE: usize = SIZEOF_U16;
 ///     key: u8,
 /// }
 ///
-/// #[async_trait]
 /// impl BlockTransformer for XorTransformer {
 ///     async fn encode(&self, data: Bytes) -> Result<Bytes, Error> {
 ///         let transformed: Vec<u8> = data.iter().map(|b| b ^ self.key).collect();
@@ -182,13 +180,18 @@ pub(crate) const VERSION_SIZE: usize = SIZEOF_U16;
 ///     }
 /// }
 /// ```
-#[async_trait]
-pub trait BlockTransformer: Send + Sync {
+pub trait BlockTransformer: Send + Sync + 'static {
     /// Encode (transform) block data before storage.
-    async fn encode(&self, data: Bytes) -> Result<Bytes, crate::error::Error>;
+    fn encode(
+        &self,
+        data: Bytes,
+    ) -> impl Future<Output = Result<Bytes, crate::error::Error>> + Send;
 
     /// Decode (inverse transform) block data after retrieval.
-    async fn decode(&self, data: Bytes) -> Result<Bytes, crate::error::Error>;
+    fn decode(
+        &self,
+        data: Bytes,
+    ) -> impl Future<Output = Result<Bytes, crate::error::Error>> + Send;
 
     /// Bytes `encode` adds to a block when that count is constant, such as a
     /// nonce and a tag.
@@ -305,8 +308,22 @@ pub(crate) fn validate_block_alignment(
     Ok(())
 }
 
+/// A placeholder [`BlockTransformer`] for SSTs without a transformer. It has no values.
+#[derive(Debug)]
+pub enum NoBlockTransformer {}
+
+impl BlockTransformer for NoBlockTransformer {
+    async fn encode(&self, _data: Bytes) -> Result<Bytes, crate::error::Error> {
+        match *self {}
+    }
+
+    async fn decode(&self, _data: Bytes) -> Result<Bytes, crate::error::Error> {
+        match *self {}
+    }
+}
+
 /// Builder for encoding a single SST block with compression and transformation.
-pub(crate) struct EncodedSsTableBlockBuilder {
+pub(crate) struct EncodedSsTableBlockBuilder<B: BlockTransformer> {
     /// builder for data blocks
     block_builder: BlockBuilder,
     /// offset of the block within the SST
@@ -316,14 +333,14 @@ pub(crate) struct EncodedSsTableBlockBuilder {
     /// codec for compressing the data block
     compression_codec: Option<CompressionCodec>,
     /// transformer for transforming the data block (e.g. encryption)
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
     /// the block size the encoded block is padded to when aligned
     block_size: usize,
     /// pad the encoded block with zeros to a multiple of `block_size`
     block_alignment: bool,
 }
 
-impl EncodedSsTableBlockBuilder {
+impl<B: BlockTransformer> EncodedSsTableBlockBuilder<B> {
     pub(crate) fn new(
         block_builder: BlockBuilder,
         offset: u64,
@@ -354,7 +371,7 @@ impl EncodedSsTableBlockBuilder {
     }
 
     /// Sets the block transformer for transforming the data block
-    pub(crate) fn with_block_transformer(mut self, transformer: Arc<dyn BlockTransformer>) -> Self {
+    pub(crate) fn with_block_transformer(mut self, transformer: Arc<B>) -> Self {
         self.block_transformer = Some(transformer);
         self
     }
@@ -405,7 +422,7 @@ pub(crate) struct EncodedSsTableFooter {
 }
 
 /// Builder for encoding the SSTable footer (filter, index, info, and metadata).
-pub(crate) struct EncodedSsTableFooterBuilder<'a, 'b> {
+pub(crate) struct EncodedSsTableFooterBuilder<'a, 'b, B: BlockTransformer> {
     /// size of all data blocks in the SST
     blocks_size: u64,
     /// first entry in the SST, key for compacted data, sequence number for WAL
@@ -415,7 +432,7 @@ pub(crate) struct EncodedSsTableFooterBuilder<'a, 'b> {
     /// codec for compressing data blocks, index blocks, and filter blocks
     compression_codec: Option<CompressionCodec>,
     /// transformer for transforming data blocks, index blocks, and filter blocks
-    block_transformer: Option<Arc<dyn BlockTransformer>>,
+    block_transformer: Option<Arc<B>>,
     /// codec for the SST info
     sst_info_codec: &'a dyn SsTableInfoCodec,
     /// builder for the index block
@@ -432,7 +449,7 @@ pub(crate) struct EncodedSsTableFooterBuilder<'a, 'b> {
     sst_type: SstType,
 }
 
-impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
+impl<'a, 'b, B: BlockTransformer> EncodedSsTableFooterBuilder<'a, 'b, B> {
     pub(crate) fn new(
         blocks_len: u64,
         sst_first_entry: Option<Bytes>,
@@ -466,7 +483,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
     }
 
     /// Sets an optional block transformer to the footer.
-    pub(crate) fn with_block_transformer(mut self, transformer: Arc<dyn BlockTransformer>) -> Self {
+    pub(crate) fn with_block_transformer(mut self, transformer: Arc<B>) -> Self {
         self.block_transformer = Some(transformer);
         self
     }
@@ -618,11 +635,11 @@ impl EncodedSsTable {
 
 /// Compresses and transforms the data using the specified
 /// compression codec and the block transformer.
-pub(crate) async fn compress_and_transform(
+pub(crate) async fn compress_and_transform<B: BlockTransformer>(
     buf: &mut Vec<u8>,
     data: Bytes,
     compression_codec: Option<CompressionCodec>,
-    block_transformer: Option<&Arc<dyn BlockTransformer>>,
+    block_transformer: Option<&Arc<B>>,
 ) -> Result<usize, SlateDBError> {
     let compressed = match compression_codec {
         None => data,
@@ -690,9 +707,9 @@ pub(crate) fn compress(
 }
 
 /// Transforms the data using the specified block transformer.
-pub(crate) async fn transform(
+pub(crate) async fn transform<B: BlockTransformer>(
     data: Bytes,
-    block_transformer: Option<&Arc<dyn BlockTransformer>>,
+    block_transformer: Option<&Arc<B>>,
 ) -> Result<Bytes, SlateDBError> {
     let transformed = match block_transformer {
         Some(t) => {
@@ -713,20 +730,41 @@ pub(crate) type LengthOffsetAndVersion = (u64, u64, u16);
 
 pub(crate) type TableInfoAndVersion = (SsTableInfo, u16);
 
-#[derive(Clone)]
-pub(crate) struct SsTableFormat {
+pub(crate) struct SsTableFormat<B: BlockTransformer = NoBlockTransformer> {
     pub(crate) block_size: usize,
     pub(crate) block_alignment: bool,
     pub(crate) min_filter_keys: u32,
     pub(crate) sst_codec: Box<dyn SsTableInfoCodec>,
     pub(crate) filter_policies: Vec<Arc<dyn FilterPolicy>>,
     pub(crate) compression_codec: Option<CompressionCodec>,
-    pub(crate) block_transformer: Option<Arc<dyn BlockTransformer>>,
+    pub(crate) block_transformer: Option<Arc<B>>,
     pub(crate) block_format: Option<crate::sst_builder::BlockFormat>,
+}
+
+impl<B: BlockTransformer> Clone for SsTableFormat<B> {
+    fn clone(&self) -> Self {
+        Self {
+            block_size: self.block_size,
+            block_alignment: self.block_alignment,
+            min_filter_keys: self.min_filter_keys,
+            sst_codec: self.sst_codec.clone(),
+            filter_policies: self.filter_policies.clone(),
+            compression_codec: self.compression_codec,
+            block_transformer: self.block_transformer.clone(),
+            block_format: self.block_format,
+        }
+    }
 }
 
 impl Default for SsTableFormat {
     fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl<B: BlockTransformer> SsTableFormat<B> {
+    /// Returns the default format with the block transformer type `B` and no transformer.
+    pub(crate) fn with_defaults() -> Self {
         Self {
             block_size: 4096,
             block_alignment: false,
@@ -740,7 +778,22 @@ impl Default for SsTableFormat {
     }
 }
 
-impl SsTableFormat {
+impl<B: BlockTransformer> SsTableFormat<B> {
+    /// Returns a copy of this format without the block transformer. Components that only
+    /// list or delete SSTs, such as the garbage collector, use it.
+    pub(crate) fn without_block_transformer(&self) -> SsTableFormat {
+        SsTableFormat {
+            block_size: self.block_size,
+            block_alignment: self.block_alignment,
+            min_filter_keys: self.min_filter_keys,
+            sst_codec: self.sst_codec.clone(),
+            filter_policies: self.filter_policies.clone(),
+            compression_codec: self.compression_codec,
+            block_transformer: None,
+            block_format: self.block_format,
+        }
+    }
+
     async fn read_length_and_metadata_offset_and_version(
         &self,
         obj: &impl ReadOnlyBlob,

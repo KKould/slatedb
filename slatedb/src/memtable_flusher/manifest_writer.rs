@@ -12,6 +12,7 @@
 //! - flush request semantics
 //! - flush waiter bookkeeping
 
+use crate::tablestore::TableTypes;
 use log::debug;
 
 use super::tracker::TrackerMessage;
@@ -109,8 +110,8 @@ pub(crate) struct ManifestWriter {
 
 impl ManifestWriter {
     /// Starts the manifest_writer subsystem by registering with the executor.
-    pub(crate) fn start(
-        db: Arc<DbInner>,
+    pub(crate) fn start<TT: TableTypes>(
+        db: Arc<DbInner<TT>>,
         manifest: FenceableManifest,
         manifest_poll_interval: Duration,
         closed_result: &dyn crate::db_status::ClosedResultWriter,
@@ -234,8 +235,8 @@ impl ManifestWriter {
     }
 }
 
-struct ManifestWriterHandler {
-    db: Arc<DbInner>,
+struct ManifestWriterHandler<TT: TableTypes> {
+    db: Arc<DbInner<TT>>,
     manifest: FenceableManifest,
     manifest_poll_interval: Duration,
     tracker_tx: SafeSender<TrackerMessage>,
@@ -254,7 +255,7 @@ struct ManifestWriterHandler {
     pending_manifest_refreshes: Vec<oneshot::Sender<Result<(), SlateDBError>>>,
 }
 
-impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
+impl<TT: TableTypes> MessageHandler<ManifestWriterCommand> for ManifestWriterHandler<TT> {
     type Notifier = ManifestWriterNotifier;
 
     fn tickers(&mut self) -> Vec<crate::dispatcher::MessageTickerDef<ManifestWriterCommand>> {
@@ -320,9 +321,9 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
     }
 }
 
-impl ManifestWriterHandler {
+impl<TT: TableTypes> ManifestWriterHandler<TT> {
     fn new(
-        db: Arc<DbInner>,
+        db: Arc<DbInner<TT>>,
         manifest: FenceableManifest,
         manifest_poll_interval: Duration,
         tracker_tx: SafeSender<TrackerMessage>,
@@ -1286,6 +1287,7 @@ mod tests {
     use crate::memtable_flusher::uploader::UploadedMemtable;
     use crate::memtable_flusher::CheckpointCursor;
     use crate::paths::PathResolver;
+    use crate::tablestore::DefaultTables;
     use crate::tablestore::{TableStore, TableStoreKind};
     use crate::types::RowEntry;
     use crate::utils::WatchableOnceCell;
@@ -1603,7 +1605,7 @@ mod tests {
         setup_harness_with_extractor(path, fp_registry, None).await
     }
 
-    fn new_handler_from_harness(harness: TestHarness) -> ManifestWriterHandler {
+    fn new_handler_from_harness(harness: TestHarness) -> ManifestWriterHandler<DefaultTables> {
         let closed_result = WatchableOnceCell::new();
         let (tracker_tx, _) =
             crate::utils::SafeSender::unbounded_channel(closed_result.result_reader());

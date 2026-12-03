@@ -71,7 +71,7 @@ impl CompactionExecuteBench {
     ) -> Result<(), crate::Error> {
         let sst_format = SsTableFormat {
             compression_codec,
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
         let table_store = Arc::new(TableStore::new(
             self.object_store.clone(),
@@ -327,7 +327,7 @@ impl CompactionExecuteBench {
     ) -> Result<(), crate::Error> {
         let sst_format = SsTableFormat {
             compression_codec,
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
         let table_store = Arc::new(TableStore::new(
             self.object_store.clone(),
@@ -345,7 +345,7 @@ impl CompactionExecuteBench {
 
         let manifest_store = Arc::new(ManifestStore::new(&self.path, os.clone()));
 
-        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier, _>::new(
             TokioCompactionExecutorOptions {
                 handle: Handle::current(),
                 options: Arc::new(worker_options),

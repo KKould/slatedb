@@ -15,6 +15,7 @@ use object_store::{coalesce_ranges, OBJECT_STORE_COALESCE_DEFAULT};
 use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
 use slatedb_common::ObjectMetadata;
+use std::future::Future;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -22,14 +23,17 @@ use ulid::Ulid;
 use crate::blob::ReadOnlyBlob;
 use crate::block_cache_policy::{should_cache_data_block, BlockCachePolicy};
 use crate::bytes_range::BytesRange;
+use crate::db_cache::NoDbCache;
 use crate::db_cache::{CacheFetch, CacheLookup, CacheTarget};
-use crate::db_cache::{CacheLoader, CachedEntry, CachedKey, DbCache, EncodedCachedFilter};
+use crate::db_cache::{CachedEntry, CachedKey, DbCache, EncodedCachedFilter};
 use crate::db_state::{SsTableHandle, SsTableId, SstType};
 use crate::error::SlateDBError;
 use crate::filter_policy::NamedFilter;
 use crate::flatbuffer_types::SsTableIndexOwned;
 use crate::format::block::Block;
-use crate::format::sst::{EncodedSsTable, EncodedSsTableBlock, SsTableFormat};
+use crate::format::sst::{
+    BlockTransformer, EncodedSsTable, EncodedSsTableBlock, NoBlockTransformer, SsTableFormat,
+};
 use crate::iter::IterationOrder;
 use crate::object_store_tag::ObjectStoreCallTag;
 pub(crate) use crate::object_store_tag::TableStoreKind;
@@ -43,19 +47,43 @@ use crate::sst_io::{read_obj, read_with_validation_retry, ReadOnlyObject};
 use crate::sst_stats::SstStats;
 use crate::sst_upload::SstUploadGuard;
 use crate::types::RowEntry;
+use std::marker::PhantomData;
 use tracing::Instrument;
 
-pub(crate) struct TableStore {
+/// The cache and block transformer types of a [`TableStore`].
+///
+/// One bundle keeps the type parameter list short: every type that holds a table store, such
+/// as iterators, readers, and the database, takes a single `T: TableTypes`.
+pub trait TableTypes: Send + Sync + 'static {
+    /// The block cache.
+    type Cache: DbCache;
+    /// The block transformer.
+    type Transformer: BlockTransformer;
+}
+
+/// A [`TableTypes`] with the cache `C` and the block transformer `B`.
+pub struct Tables<C = NoDbCache, B = NoBlockTransformer>(PhantomData<fn() -> (C, B)>);
+
+impl<C: DbCache, B: BlockTransformer> TableTypes for Tables<C, B> {
+    type Cache = C;
+    type Transformer = B;
+}
+
+/// The table types of a database built with the default cache and no block transformer.
+pub(crate) type DefaultTables =
+    Tables<crate::db_cache::DbCacheWrapper<crate::db_cache::DefaultDbCache>, NoBlockTransformer>;
+
+pub(crate) struct TableStore<T: TableTypes = Tables> {
     object_store: Arc<dyn ObjectStore>,
     // `sst_format` and `path_resolver` are behind `Arc`s so that building a
     // cache-miss loader on every cached read is a few refcount bumps rather than
     // a deep clone plus path formatting.
-    sst_format: Arc<SsTableFormat>,
+    sst_format: Arc<SsTableFormat<T::Transformer>>,
     path_resolver: Arc<PathResolver>,
     #[allow(dead_code)]
     fp_registry: Arc<FailPointRegistry>,
     /// In-memory cache for data blocks and SST metadata.
-    cache: Option<Arc<dyn DbCache>>,
+    cache: Option<Arc<T::Cache>>,
     /// Selects which components to insert into the cache.
     block_cache_policy: BlockCachePolicy,
     /// Which component owns this store. Tagged on compacted-SST calls.
@@ -74,12 +102,12 @@ fn record_read_block_cache_counts(span: &tracing::Span, cache_hits: usize, cache
     span.record("cache_misses", cache_misses as u64);
 }
 
-impl TableStore {
+impl<C: DbCache, B: BlockTransformer> TableStore<Tables<C, B>> {
     pub(crate) fn new<P: Into<Path>>(
         object_store: Arc<dyn ObjectStore>,
-        sst_format: SsTableFormat,
+        sst_format: SsTableFormat<B>,
         root_path: P,
-        block_cache: Option<Arc<dyn DbCache>>,
+        block_cache: Option<Arc<C>>,
         kind: TableStoreKind,
         block_cache_policy: BlockCachePolicy,
     ) -> Self {
@@ -96,10 +124,10 @@ impl TableStore {
 
     pub(crate) fn new_with_fp_registry(
         object_store: Arc<dyn ObjectStore>,
-        sst_format: SsTableFormat,
+        sst_format: SsTableFormat<B>,
         path_resolver: PathResolver,
         fp_registry: Arc<FailPointRegistry>,
-        cache: Option<Arc<dyn DbCache>>,
+        cache: Option<Arc<C>>,
         kind: TableStoreKind,
         block_cache_policy: BlockCachePolicy,
     ) -> Self {
@@ -113,7 +141,9 @@ impl TableStore {
             kind,
         }
     }
+}
 
+impl<T: TableTypes> TableStore<T> {
     /// Gracefully close the block cache, flushing in-memory entries to disk.
     pub(crate) async fn close_cache(&self) -> Result<(), crate::Error> {
         if let Some(ref cache) = self.cache {
@@ -128,7 +158,7 @@ impl TableStore {
         self: &Arc<Self>,
         id: SsTableId,
         segment: Option<Bytes>,
-    ) -> EncodedSsTableWriter {
+    ) -> EncodedSsTableWriter<T> {
         let object_store = self.object_store.clone();
         let (object_store, upload_guard) = SstUploadGuard::new(object_store);
         let path = self.path(&id);
@@ -148,7 +178,7 @@ impl TableStore {
         }
     }
 
-    pub(crate) fn table_builder(&self) -> EncodedSsTableBuilder {
+    pub(crate) fn table_builder(&self) -> EncodedSsTableBuilder<T::Transformer> {
         self.sst_format.table_builder()
     }
 
@@ -257,7 +287,7 @@ impl TableStore {
     /// dropped.
     async fn decode_and_refresh_filter(
         &self,
-        cache: &Arc<dyn DbCache>,
+        cache: &Arc<T::Cache>,
         cache_key: CachedKey,
         encoded: &[EncodedCachedFilter],
     ) -> Arc<[NamedFilter]> {
@@ -449,10 +479,9 @@ impl TableStore {
             // and on the rare foyer-machinery error an insert would likely fail too.
             let fetch = if cache_blocks {
                 cache
-                    .fetch_filter(
-                        cache_key.clone(),
-                        self.read_loader(handle, CacheTarget::Filters, segment.clone()),
-                    )
+                    .fetch_filter(cache_key.clone(), || {
+                        self.read_entry(handle, CacheTarget::Filters, segment.clone())
+                    })
                     .await
                     .ok()
             } else {
@@ -509,10 +538,9 @@ impl TableStore {
             // See `read_filters` for the rationale on the fall-through path.
             let entry = if cache_blocks {
                 cache
-                    .fetch_stats(
-                        cache_key,
-                        self.read_loader(handle, CacheTarget::Stats, segment.clone()),
-                    )
+                    .fetch_stats(cache_key, || {
+                        self.read_entry(handle, CacheTarget::Stats, segment.clone())
+                    })
                     .await
                     .ok()
                     .map(|fetch| fetch.entry)
@@ -566,10 +594,9 @@ impl TableStore {
             // See `read_filters` for the rationale on the fall-through path.
             let fetch = if cache_blocks {
                 cache
-                    .fetch_index(
-                        cache_key,
-                        self.read_loader(handle, CacheTarget::Index, segment.clone()),
-                    )
+                    .fetch_index(cache_key, || {
+                        self.read_entry(handle, CacheTarget::Index, segment.clone())
+                    })
                     .await
                     .ok()
             } else {
@@ -597,19 +624,19 @@ impl TableStore {
         Ok(Arc::new(index))
     }
 
-    /// Build a [`CacheLoader`] for a section-level cache entry (filter, stats,
+    /// Build the load future for a section-level cache entry (filter, stats,
     /// or index). Panics on [`CacheTarget::Data`]: data blocks resolve through
-    /// [`Self::block_loader`] because they require a block index lookup.
+    /// [`Self::block_entry`] because they require a block index lookup.
     ///
     /// Called on every cached read, including hits where the loader never runs,
     /// so it only captures cheap handles; the SST path is resolved inside the
     /// loader.
-    fn read_loader(
+    fn read_entry(
         &self,
         handle: &SsTableHandle,
         target: CacheTarget,
         segment: Option<Bytes>,
-    ) -> CacheLoader {
+    ) -> impl Future<Output = Result<CachedEntry, crate::Error>> + Send + 'static {
         let id = handle.id;
         let info = handle.info.clone();
         let object_store = self.object_store.clone();
@@ -617,61 +644,59 @@ impl TableStore {
         let sst_format = self.sst_format.clone();
         let tag =
             ObjectStoreCallTag::new_with_segment(self.kind, SstType::from(&handle.id), segment);
-        Box::new(move || {
-            Box::pin(async move {
-                let path = path_resolver.sst_path(&id);
-                // Only the stats arm can produce `None` (stats_len > 0 but no
-                // stats decoded); filters and index always yield an entry.
-                let entry = read_with_validation_retry(tag, async |tag| {
-                    let obj = ReadOnlyObject {
-                        object_store: object_store.clone(),
-                        path: path.clone(),
-                        tag,
-                    };
-                    match target.clone() {
-                        CacheTarget::Filters => {
-                            let filters = sst_format
-                                .read_filters(&info, &obj)
-                                .await
-                                .map_err(|e| e.with_path(&obj.path))?;
-                            Ok(Some(CachedEntry::with_filters(&filters)))
-                        }
-                        CacheTarget::Stats => {
-                            let stats = sst_format
-                                .read_stats(&info, &obj)
-                                .await
-                                .map_err(|e| e.with_path(&obj.path))?;
-                            Ok(stats.map(|s| CachedEntry::with_sst_stats(Arc::new(s))))
-                        }
-                        CacheTarget::Index => {
-                            let index = sst_format
-                                .read_index(&info, &obj)
-                                .await
-                                .map_err(|e| e.with_path(&obj.path))?;
-                            Ok(Some(CachedEntry::with_sst_index(&index)))
-                        }
-                        CacheTarget::Data(_) => {
-                            unreachable!("data blocks use block_loader, not read_loader")
-                        }
+        async move {
+            let path = path_resolver.sst_path(&id);
+            // Only the stats arm can produce `None` (stats_len > 0 but no
+            // stats decoded); filters and index always yield an entry.
+            let entry = read_with_validation_retry(tag, async |tag| {
+                let obj = ReadOnlyObject {
+                    object_store: object_store.clone(),
+                    path: path.clone(),
+                    tag,
+                };
+                match target.clone() {
+                    CacheTarget::Filters => {
+                        let filters = sst_format
+                            .read_filters(&info, &obj)
+                            .await
+                            .map_err(|e| e.with_path(&obj.path))?;
+                        Ok(Some(CachedEntry::with_filters(&filters)))
                     }
-                })
-                .await?;
-                entry.ok_or_else(|| {
-                    crate::Error::data("stats_len > 0 but read_stats returned no stats".to_string())
-                })
+                    CacheTarget::Stats => {
+                        let stats = sst_format
+                            .read_stats(&info, &obj)
+                            .await
+                            .map_err(|e| e.with_path(&obj.path))?;
+                        Ok(stats.map(|s| CachedEntry::with_sst_stats(Arc::new(s))))
+                    }
+                    CacheTarget::Index => {
+                        let index = sst_format
+                            .read_index(&info, &obj)
+                            .await
+                            .map_err(|e| e.with_path(&obj.path))?;
+                        Ok(Some(CachedEntry::with_sst_index(&index)))
+                    }
+                    CacheTarget::Data(_) => {
+                        unreachable!("data blocks use block_entry, not read_entry")
+                    }
+                }
             })
-        })
+            .await?;
+            entry.ok_or_else(|| {
+                crate::Error::data("stats_len > 0 but read_stats returned no stats".to_string())
+            })
+        }
     }
 
-    /// Like [`Self::read_loader`], this runs on every cached block read, so it
+    /// Like [`Self::read_entry`], this runs on every cached block read, so it
     /// only captures cheap handles and resolves the SST path inside the loader.
-    fn block_loader(
+    fn block_entry(
         &self,
         handle: &SsTableHandle,
         index: Arc<SsTableIndexOwned>,
         block_num: usize,
         segment: Option<Bytes>,
-    ) -> CacheLoader {
+    ) -> impl Future<Output = Result<CachedEntry, crate::Error>> + Send + 'static {
         let id = handle.id;
         let info = handle.info.clone();
         let object_store = self.object_store.clone();
@@ -679,24 +704,22 @@ impl TableStore {
         let sst_format = self.sst_format.clone();
         let tag =
             ObjectStoreCallTag::new_with_segment(self.kind, SstType::from(&handle.id), segment);
-        Box::new(move || {
-            Box::pin(async move {
-                let path = path_resolver.sst_path(&id);
-                let block = read_with_validation_retry(tag, async |tag| {
-                    let obj = ReadOnlyObject {
-                        object_store: object_store.clone(),
-                        path: path.clone(),
-                        tag,
-                    };
-                    sst_format
-                        .read_block(&info, &index, block_num, &obj)
-                        .await
-                        .map_err(|e| e.with_path(&obj.path))
-                })
-                .await?;
-                Ok(CachedEntry::with_block(&block))
+        async move {
+            let path = path_resolver.sst_path(&id);
+            let block = read_with_validation_retry(tag, async |tag| {
+                let obj = ReadOnlyObject {
+                    object_store: object_store.clone(),
+                    path: path.clone(),
+                    tag,
+                };
+                sst_format
+                    .read_block(&info, &index, block_num, &obj)
+                    .await
+                    .map_err(|e| e.with_path(&obj.path))
             })
-        })
+            .await?;
+            Ok(CachedEntry::with_block(&block))
+        }
     }
 
     #[allow(dead_code)]
@@ -838,7 +861,7 @@ impl TableStore {
                 let block_num = blocks.start;
                 let offset = index.borrow().block_meta().get(block_num).offset();
                 let cache_key: CachedKey = (handle.id, offset).into();
-                let loader = self.block_loader(handle, index.clone(), block_num, segment.clone());
+                let loader = || self.block_entry(handle, index.clone(), block_num, segment.clone());
                 if let Ok(fetch) = cache.fetch_block(cache_key, loader).await {
                     if let Some(block) = fetch.entry.block() {
                         let (cache_hits, cache_misses) = match fetch.lookup {
@@ -1001,7 +1024,7 @@ impl TableStore {
             .any(|policy| policy.supports_prefix_queries())
     }
 
-    pub(crate) fn cache(&self) -> Option<&Arc<dyn DbCache>> {
+    pub(crate) fn cache(&self) -> Option<&Arc<T::Cache>> {
         self.cache.as_ref()
     }
 
@@ -1011,7 +1034,7 @@ impl TableStore {
     /// compactor reads bypass it so compaction input does not pollute the
     /// cache.
     // TODO: revisit this when the read side of BlockCachePolicy is implemented.
-    fn cache_for_reads(&self) -> Option<&Arc<dyn DbCache>> {
+    fn cache_for_reads(&self) -> Option<&Arc<T::Cache>> {
         if self.kind == TableStoreKind::Compactor {
             None
         } else {
@@ -1070,7 +1093,7 @@ impl TableStore {
     /// `ranges` from `cache`.
     async fn evict_blocks_from_cache(
         &self,
-        cache: &Arc<dyn DbCache>,
+        cache: &Arc<T::Cache>,
         handle: &SsTableHandle,
         ranges: &[BytesRange],
         segment: Option<Bytes>,
@@ -1134,18 +1157,18 @@ async fn write_sst_streaming_in_object_store(
     Ok(())
 }
 
-pub(crate) struct EncodedSsTableWriter {
+pub(crate) struct EncodedSsTableWriter<T: TableTypes = Tables> {
     id: SsTableId,
-    builder: EncodedSsTableBuilder,
+    builder: EncodedSsTableBuilder<T::Transformer>,
     writer: Option<BufWriter>,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<T>>,
     bytes_written: usize,
     upload_guard: SstUploadGuard,
     #[cfg(test)]
     blocks_written: usize,
 }
 
-impl EncodedSsTableWriter {
+impl<T: TableTypes> EncodedSsTableWriter<T> {
     /// Adds an entry to the SSTable and returns the size of the block that was finished if any.
     /// The block size is calculated after applying any compression if enabled.
     /// The block size is None if the builder has not finished compacting a block yet.
@@ -1312,7 +1335,10 @@ fn slatedb_io_error() -> SlateDBError {
 #[cfg(test)]
 mod tests {
     use crate::config::TracingOptions;
+    use crate::db_cache::NoDbCache;
     use crate::read_trace::{ReadTrace, SstTraceLevel};
+    use crate::tablestore::TableTypes;
+    use crate::tablestore::Tables;
     use crate::types::KeyValue;
     use bytes::Bytes;
     use futures::future;
@@ -1497,7 +1523,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
@@ -1568,7 +1594,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             os.clone(),
             format,
             Path::from(ROOT),
@@ -1611,7 +1637,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             os.clone(),
             format,
             Path::from(ROOT),
@@ -1719,7 +1745,9 @@ mod tests {
         os.put_opts_gate.release();
     }
 
-    async fn large_tail_writer(ts: &Arc<TableStore>) -> super::EncodedSsTableWriter {
+    async fn large_tail_writer<TT: TableTypes>(
+        ts: &Arc<TableStore<TT>>,
+    ) -> super::EncodedSsTableWriter<TT> {
         let mut writer = ts.table_writer(SsTableId::from(ulid::Ulid::new()), Some(Bytes::new()));
         writer
             .add(RowEntry::new_value(
@@ -1865,7 +1893,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             os.clone(),
             format,
             Path::from(ROOT),
@@ -2107,7 +2135,7 @@ mod tests {
             min_filter_keys: u32::MAX,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             main_store.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -2203,7 +2231,7 @@ mod tests {
                     min_filter_keys: 1,
                     ..SsTableFormat::default()
                 };
-                let writer = TableStore::new(
+                let writer = TableStore::<Tables>::new(
                     main_store.clone(),
                     format.clone(),
                     Path::from(ROOT),
@@ -2227,7 +2255,7 @@ mod tests {
                     .unwrap();
 
                 let meta_cache = Arc::new(TestCache::new());
-                let cache: Option<Arc<dyn DbCache>> = if cache_enabled {
+                let cache: Option<Arc<SplitCache<NoDbCache, TestCache>>> = if cache_enabled {
                     Some(Arc::new(
                         SplitCache::new().with_meta_cache(Some(meta_cache)).build(),
                     ))
@@ -2326,7 +2354,7 @@ mod tests {
 
     struct ReadBlocksSpanTest {
         writer: TableStore,
-        reader: TableStore,
+        reader: TableStore<Tables<SplitCache<TestCache, NoDbCache>>>,
         block_cache: Arc<TestCache>,
         handle: SsTableHandle,
         index: Arc<SsTableIndexOwned>,
@@ -2374,7 +2402,7 @@ mod tests {
                 min_filter_keys: u32::MAX,
                 ..SsTableFormat::default()
             };
-            let writer = TableStore::new(
+            let writer = TableStore::<Tables>::new(
                 main_store.clone(),
                 format.clone(),
                 Path::from(ROOT),
@@ -2428,8 +2456,8 @@ mod tests {
         })
     }
 
-    fn verify_read_blocks_span(
-        store: &TableStore,
+    fn verify_read_blocks_span<TT: TableTypes>(
+        store: &TableStore<TT>,
         handle: &SsTableHandle,
         index: Arc<SsTableIndexOwned>,
         trace_id: &str,
@@ -2600,7 +2628,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             main_store.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -2666,7 +2694,7 @@ mod tests {
     async fn test_read_stats_honors_cache_blocks() {
         let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             main_store.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -3232,7 +3260,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
@@ -3301,7 +3329,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             retrying,
             format.clone(),
             Path::from(ROOT),
@@ -3335,7 +3363,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
@@ -3366,7 +3394,7 @@ mod tests {
     #[tokio::test]
     async fn test_metadata_for_compacted_sst() {
         let main_store = make_store();
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<Tables>::new(
             main_store.clone(),
             SsTableFormat::default(),
             Path::from(ROOT),
@@ -3399,7 +3427,7 @@ mod tests {
         #[case] target_bytes: usize,
         #[case] expected: Range<usize>,
     ) {
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             make_store(),
             SsTableFormat::default(),
             Path::from(ROOT),
@@ -3438,7 +3466,7 @@ mod tests {
         #[case] filter_offset: u64,
         #[case] index_offset: u64,
     ) {
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             make_store(),
             SsTableFormat::default(),
             Path::from(ROOT),
@@ -3524,7 +3552,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             inner.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -3554,9 +3582,7 @@ mod tests {
 
         // given: a reader whose cache holds the `cached` blocks
         let recording = Arc::new(RecordingObjectStore::new(inner.clone()));
-        let cache = cached
-            .is_some()
-            .then(|| Arc::new(FoyerCache::new()) as Arc<dyn DbCache>);
+        let cache = cached.is_some().then(|| Arc::new(FoyerCache::new()));
         let reader = TableStore::new(
             recording.clone(),
             format,
@@ -3646,7 +3672,7 @@ mod tests {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
 
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             inner.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -3681,7 +3707,7 @@ mod tests {
             release: release.clone(),
         });
         let counting_store: Arc<dyn ObjectStore> = counting.clone();
-        let cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new());
+        let cache = Arc::new(FoyerCache::new());
         let reader = Arc::new(TableStore::new(
             counting_store,
             format,
@@ -3758,7 +3784,7 @@ mod tests {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
 
-        let writer = TableStore::new(
+        let writer = TableStore::<Tables>::new(
             inner.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -3801,7 +3827,7 @@ mod tests {
             release: release.clone(),
         });
         let counting_store: Arc<dyn ObjectStore> = counting.clone();
-        let cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new());
+        let cache = Arc::new(FoyerCache::new());
         let reader = Arc::new(TableStore::new(
             counting_store,
             format,

@@ -2,6 +2,7 @@ use crate::error::SlateDBError;
 use crate::manifest::ManifestCore;
 use crate::mem_table::WritableKVTable;
 use crate::tablestore::TableStore;
+use crate::tablestore::TableTypes;
 #[cfg(test)]
 use crate::wal::slatedb::iterator::{
     SlateDbWalIterator, SlateDbWalIteratorOptions, WalIteratorEndBound,
@@ -40,9 +41,9 @@ pub(crate) struct ReplayedMemtable {
     pub(crate) last_wal_id: u64,
 }
 
-pub(crate) struct WalReplayIterator<I: WalIteratorTrait> {
+pub(crate) struct WalReplayIterator<I: WalIteratorTrait, TT: TableTypes> {
     options: WalReplayOptions,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<TT>>,
     wal_iter: I,
     terminal_result: Option<Result<(), SlateDBError>>,
     /// The greatest WAL ID such that it and every WAL file before it in the replay
@@ -56,13 +57,13 @@ pub(crate) struct WalReplayIterator<I: WalIteratorTrait> {
 }
 
 #[cfg(test)]
-impl WalReplayIterator<SlateDbWalIterator> {
+impl<TT: TableTypes> WalReplayIterator<SlateDbWalIterator, TT> {
     pub(crate) fn range(
         wal_id_range: Range<u64>,
         db_state: &ManifestCore,
         iterator_options: SlateDbWalIteratorOptions,
         replay_options: WalReplayOptions,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         wal_store: Arc<WalTableStore>,
     ) -> Result<Self, SlateDBError> {
         let wal_iter = SlateDbWalIterator::range(
@@ -75,12 +76,12 @@ impl WalReplayIterator<SlateDbWalIterator> {
     }
 }
 
-impl<I: WalIteratorTrait> WalReplayIterator<I> {
+impl<I: WalIteratorTrait, TT: TableTypes> WalReplayIterator<I, TT> {
     pub(crate) fn for_wal_iterator(
         wal_iter: I,
         db_state: &ManifestCore,
         options: WalReplayOptions,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
     ) -> Result<Self, SlateDBError> {
         // load the last seq number from manifest, and use it as the starting seq number to avoid
         // replaying the entries that are already in the L0 SST. while replaying the WALs, we'll
@@ -201,6 +202,7 @@ mod tests {
     use crate::manifest::ManifestCore;
     use crate::mem_table::WritableKVTable;
     use crate::proptest_util::{rng, sample};
+    use crate::tablestore::TableTypes;
     use crate::tablestore::{TableStore, TableStoreKind};
     use crate::types::RowEntry;
     use crate::wal::slatedb::store::WalTableStore;
@@ -227,11 +229,11 @@ mod tests {
         }
     }
 
-    impl WalReplayIterator<SlateDbWalIterator> {
+    impl<TT: TableTypes> WalReplayIterator<SlateDbWalIterator, TT> {
         async fn all_wal_ids(
             db_state: &ManifestCore,
             options: WalReplayOptions,
-            table_store: Arc<TableStore>,
+            table_store: Arc<TableStore<TT>>,
             wal_store: Arc<WalTableStore>,
         ) -> Result<Self, SlateDBError> {
             let wal_id_start = db_state.replay_after_wal_id + 1;

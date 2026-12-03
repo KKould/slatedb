@@ -52,6 +52,7 @@
 //! The coordinator emits complementary metrics (`jobs_claimed`, `jobs_reclaimed`,
 //! `worker_last_heartbeat_ms`) on its own recorder.
 
+use crate::tablestore::TableTypes;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -222,10 +223,10 @@ impl CompactionWorkerHandler {
     /// Builds the worker's [`CompactionWorkerHandler`] and the receiver that
     /// the handler reads completion messages from. Shared between the
     /// standalone `run()` path and the embedded-worker path in `Compactor::run`.
-    pub(crate) fn build_worker_handler<F: CompactionFilterSupplier>(
+    pub(crate) fn build_worker_handler<TT: TableTypes, F: CompactionFilterSupplier>(
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         options: Arc<CompactionWorkerOptions>,
         worker_runtime: Handle,
         rand: Arc<DbRand>,
@@ -776,6 +777,7 @@ impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
 #[cfg(test)]
 mod tests {
     use crate::compaction_filter::NoCompactionFilterSupplier;
+    use crate::tablestore::Tables;
     use std::time::Duration;
 
     use super::*;
@@ -1312,7 +1314,7 @@ mod tests {
         let gated = Arc::new(GatedObjectStore::new(inner.clone()));
         let gated_store: Arc<dyn ObjectStore> = gated.clone();
         let root_path = Path::from("testdb-worker-planning-heartbeat");
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             gated_store,
             SsTableFormat {
                 block_size: 256,
@@ -1370,8 +1372,8 @@ mod tests {
             .unwrap();
         // Wire up the executor and handler.
         let (tx, rx) = async_channel::unbounded::<WorkerMessage>();
-        let executor: Arc<dyn CompactionExecutor + Send + Sync> =
-            Arc::new(TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+        let executor: Arc<dyn CompactionExecutor + Send + Sync> = Arc::new(
+            TokioCompactionExecutor::<NoCompactionFilterSupplier, _>::new(
                 TokioCompactionExecutorOptions {
                     handle: Handle::current(),
                     options: options.clone(),
@@ -1387,7 +1389,8 @@ mod tests {
                     merge_operator: None,
                     compaction_filter_supplier: None,
                 },
-            ));
+            ),
+        );
         let handler = CompactionWorkerHandler::new(
             "worker-plan-hb".to_string(),
             options.clone(),

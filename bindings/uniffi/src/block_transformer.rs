@@ -20,11 +20,10 @@ pub trait BlockTransformer: Send + Sync {
     fn decode(&self, data: Vec<u8>) -> Result<Vec<u8>, BlockTransformerCallbackError>;
 }
 
-struct BlockTransformerAdapter {
+pub(crate) struct BlockTransformerAdapter {
     inner: Arc<dyn BlockTransformer>,
 }
 
-#[async_trait::async_trait]
 impl slatedb::BlockTransformer for BlockTransformerAdapter {
     async fn encode(&self, data: Bytes) -> Result<Bytes, slatedb::Error> {
         let inner = self.inner.clone();
@@ -60,13 +59,14 @@ where
 
 pub(crate) fn adapt_block_transformer(
     inner: Arc<dyn BlockTransformer>,
-) -> Arc<dyn slatedb::BlockTransformer> {
+) -> Arc<BlockTransformerAdapter> {
     Arc::new(BlockTransformerAdapter { inner })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use slatedb::BlockTransformer as _;
 
     /// Flips every byte: its own inverse, and any block it did not write
     /// decodes to garbage the block decoder refuses.

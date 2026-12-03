@@ -1,3 +1,4 @@
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -60,20 +61,20 @@ pub(crate) struct SpawnFetchResult {
 /// no range/view abstraction, filters, cache controls, descending mode, or seek
 /// operation. Construction loads metadata without fetching data blocks, and
 /// replay can speculatively spawn those block fetches under shared limits.
-pub(crate) struct WalSstIterator {
+pub(crate) struct WalSstIterator<B: BlockTransformer = NoBlockTransformer> {
     table: WalFileHandle,
     index: Arc<SsTableIndexOwned>,
     block_iter: Option<DataBlockIterator<Arc<Block>>>,
     next_block_idx_to_fetch: usize,
     fetch_tasks: VecDeque<FetchTask>,
-    table_store: Arc<WalTableStore>,
+    table_store: Arc<WalTableStore<B>>,
     options: WalSstIteratorOptions,
 }
 
-impl WalSstIterator {
+impl<B: BlockTransformer> WalSstIterator<B> {
     pub(crate) async fn new(
         table: WalFileHandle,
-        table_store: Arc<WalTableStore>,
+        table_store: Arc<WalTableStore<B>>,
         options: WalSstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         assert!(options.target_bytes_to_fetch > 0);
@@ -291,8 +292,10 @@ mod tests {
         wal_id: u64,
         rows: &[RowEntry],
     ) -> WalFileHandle {
-        let mut builder =
-            EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}));
+        let mut builder = EncodedWalSsTableBuilder::<NoBlockTransformer>::new(
+            32,
+            Box::new(FlatBufferSsTableInfoCodec {}),
+        );
         for row in rows.iter().cloned() {
             builder.add(row).await.unwrap();
         }

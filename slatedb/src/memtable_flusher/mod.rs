@@ -26,6 +26,7 @@ use crate::manifest::store::FenceableManifest;
 use crate::memtable_flusher::manifest_writer::ManifestWriter;
 use crate::memtable_flusher::tracker::FlushTracker;
 use crate::memtable_flusher::uploader::Uploader;
+use crate::tablestore::TableTypes;
 use crate::utils::SafeSender;
 use log::warn;
 use std::sync::Arc;
@@ -70,9 +71,9 @@ impl MemtableFlusher {
         }
     }
 
-    pub(crate) fn start(
+    pub(crate) fn start<TT: TableTypes>(
         &self,
-        inner: Arc<DbInner>,
+        inner: Arc<DbInner<TT>>,
         manifest: FenceableManifest,
         tokio_handle: &Handle,
         executor: &MessageHandlerExecutor,

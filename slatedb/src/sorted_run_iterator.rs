@@ -4,7 +4,7 @@ use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
 use crate::iter::{IterationOrder, RowEntryIterator};
 use crate::sst_iter::{SstIterator, SstIteratorOptions, SstTracingContext, SstView};
-use crate::tablestore::TableStore;
+use crate::tablestore::{TableStore, TableTypes, Tables};
 use crate::types::RowEntry;
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -50,13 +50,13 @@ impl<'a> SortedRunView<'a> {
         }
     }
 
-    pub(crate) async fn build_next_iter(
+    pub(crate) async fn build_next_iter<TT: TableTypes>(
         &mut self,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iterator_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
-    ) -> Result<Option<SstIterator<'a>>, SlateDBError> {
+    ) -> Result<Option<SstIterator<'a, TT>>, SlateDBError> {
         let order = sst_iterator_options.order;
         let next_iter = if let Some(view) = self.pop_sst(order) {
             Some(SstIterator::new_with_stats(
@@ -123,23 +123,23 @@ impl DescendingIteratorState {
 /// already yields keys ascending and, within a key, sequence numbers
 /// descending. Descending iteration needs the extra bookkeeping described on
 /// [`DescendingIteratorState`].
-pub(crate) struct SortedRunIterator<'a> {
-    table_store: Arc<TableStore>,
+pub(crate) struct SortedRunIterator<'a, TT: TableTypes = Tables> {
+    table_store: Arc<TableStore<TT>>,
     sst_iter_options: SstIteratorOptions,
     sst_tracing_context: Option<SstTracingContext>,
     db_stats: Option<DbStats>,
     view: SortedRunView<'a>,
-    current_iter: Option<SstIterator<'a>>,
+    current_iter: Option<SstIterator<'a, TT>>,
     /// Present only for descending scans; ascending scans chain the SST
     /// iterators directly and carry no state of their own.
     descending_state: Option<DescendingIteratorState>,
     initialized: bool,
 }
 
-impl<'a> SortedRunIterator<'a> {
+impl<'a, TT: TableTypes> SortedRunIterator<'a, TT> {
     async fn new(
         view: SortedRunView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -165,7 +165,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned<T: RangeBounds<Bytes>>(
         range: T,
         sorted_run: SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -188,7 +188,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned_from_tables(
         tables: VecDeque<SsTableView>,
         range: BytesRange,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -207,7 +207,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned_initialized<T: RangeBounds<Bytes>>(
         range: T,
         sorted_run: SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         SortedRunIterator::new_owned_initialized_with_stats(
@@ -224,7 +224,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned_initialized_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         sorted_run: SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -245,7 +245,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_borrowed<T: RangeBounds<&'a [u8]>>(
         range: T,
         sorted_run: &'a SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         Self::new_borrowed_with_stats(range, sorted_run, table_store, sst_iter_options, None).await
@@ -254,7 +254,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_borrowed_with_stats<T: RangeBounds<&'a [u8]>>(
         range: T,
         sorted_run: &'a SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Self, SlateDBError> {
@@ -268,7 +268,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_borrowed_initialized<T: RangeBounds<&'a [u8]>>(
         range: T,
         sorted_run: &'a SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         sst_iter_options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         let mut iter =
@@ -403,7 +403,7 @@ impl<'a> SortedRunIterator<'a> {
     }
 }
 
-impl RowEntryIterator for SortedRunIterator<'_> {
+impl<TT: TableTypes> RowEntryIterator for SortedRunIterator<'_, TT> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         if !self.initialized {
             if let Some(iter) = self.current_iter.as_mut() {
@@ -430,7 +430,7 @@ impl RowEntryIterator for SortedRunIterator<'_> {
     async fn seek(&mut self, next_key: &[u8]) -> Result<(), SlateDBError> {
         debug_assert!(
             matches!(self.sst_iter_options.order, IterationOrder::Ascending),
-            "descending seek is rejected in DbIterator::seek and must not reach a sorted run"
+            "descending seek is rejected in DbIteratorImpl::seek and must not reach a sorted run"
         );
         if !self.initialized {
             return Err(SlateDBError::IteratorNotInitialized);
@@ -479,7 +479,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -538,7 +538,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -629,7 +629,10 @@ mod tests {
     }
 
     /// Writes each entry set as one SST and returns them as sorted run 0.
-    async fn build_sr(table_store: &Arc<TableStore>, sst_sets: Vec<Vec<RowEntry>>) -> SortedRun {
+    async fn build_sr<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
+        sst_sets: Vec<Vec<RowEntry>>,
+    ) -> SortedRun {
         build_sorted_runs(table_store, &[sst_sets], usize::MAX)
             .await
             .remove(0)
@@ -820,7 +823,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -912,7 +915,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -958,7 +961,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -998,7 +1001,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             format,
             root_path.clone(),
@@ -1026,7 +1029,7 @@ mod tests {
     async fn test_seek_through_sorted_run() {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store,
             SsTableFormat::default(),
             root_path.clone(),
@@ -1075,9 +1078,9 @@ mod tests {
         buf.freeze()
     }
 
-    async fn build_sorted_run_from_table<R: SampleRange<u64> + Clone>(
+    async fn build_sorted_run_from_table<TT: TableTypes, R: SampleRange<u64> + Clone>(
         table: &BTreeMap<Bytes, Bytes>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         entries_per_sst: R,
         rng: &mut TestRng,
     ) -> SortedRun {
@@ -1108,8 +1111,8 @@ mod tests {
         SortedRun::new(0, ssts)
     }
 
-    async fn build_sr_with_ssts(
-        table_store: Arc<TableStore>,
+    async fn build_sr_with_ssts<TT: TableTypes>(
+        table_store: Arc<TableStore<TT>>,
         n: usize,
         keys_per_sst: usize,
         mut key_gen: OrderedBytesGenerator,
@@ -1134,8 +1137,8 @@ mod tests {
         use super::*;
         use crate::sst_builder::BlockFormat;
 
-        async fn build_sst_v1(
-            table_store: &Arc<TableStore>,
+        async fn build_sst_v1<TT: TableTypes>(
+            table_store: &Arc<TableStore<TT>>,
             keys_and_values: &[(&[u8], &[u8])],
         ) -> SsTableHandle {
             let mut builder = table_store
@@ -1152,8 +1155,8 @@ mod tests {
                 .unwrap()
         }
 
-        async fn build_sst_v2(
-            table_store: &Arc<TableStore>,
+        async fn build_sst_v2<TT: TableTypes>(
+            table_store: &Arc<TableStore<TT>>,
             keys_and_values: &[(&[u8], &[u8])],
         ) -> SsTableHandle {
             // V2 is now the default, so no need to explicitly set block format
@@ -1178,7 +1181,7 @@ mod tests {
                 min_filter_keys: 10,
                 ..SsTableFormat::default()
             };
-            let table_store = Arc::new(TableStore::new(
+            let table_store = Arc::new(TableStore::<Tables>::new(
                 object_store,
                 format,
                 root_path,
@@ -1251,7 +1254,7 @@ mod tests {
                 min_filter_keys: 10,
                 ..SsTableFormat::default()
             };
-            let table_store = Arc::new(TableStore::new(
+            let table_store = Arc::new(TableStore::<Tables>::new(
                 object_store,
                 format,
                 root_path,

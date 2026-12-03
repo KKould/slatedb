@@ -23,6 +23,10 @@
 pub use crate::db_status::{DbStatus, SegmentPrefix};
 
 use crate::db_cache::CacheTarget;
+use crate::db_iter::DbIteratorImpl;
+use crate::db_iter::DbRecencyIteratorImpl;
+use crate::db_snapshot::DbSnapshotImpl;
+use crate::db_transaction::DbTransactionImpl;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -33,7 +37,6 @@ use object_store::path::Path;
 use object_store::{parse_url_opts, ObjectStore};
 
 use crate::compactor::COMPACTOR_TASK_NAME;
-use crate::db_transaction::DbTransaction;
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::garbage_collector::GC_TASK_NAME;
 use crate::transaction_manager::IsolationLevel;
@@ -51,8 +54,6 @@ use crate::config::{
     Settings, WriteOptions,
 };
 use crate::db_common::extract_segment_prefix;
-use crate::db_iter::{DbIterator, DbRecencyIterator};
-use crate::db_snapshot::DbSnapshot;
 use crate::db_state::{collect_touched_segments, DbState, SsTableHandle, SsTableId};
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
@@ -64,7 +65,7 @@ use crate::oracle::{DbOracle, Oracle};
 use crate::prefix_extractor::PrefixExtractor;
 use crate::reader::{Reader, ScanContext};
 use crate::snapshot_manager::SnapshotManager;
-use crate::tablestore::TableStore;
+use crate::tablestore::{DefaultTables, TableStore, TableTypes};
 use crate::transaction_manager::TransactionManager;
 use crate::types::KeyValue;
 use crate::utils::{format_bytes_si, SafeSender, WatchableOnceCellReader};
@@ -82,12 +83,12 @@ pub use builder::DbReaderBuilder;
 
 pub(crate) mod builder;
 
-pub(crate) struct DbInner {
+pub(crate) struct DbInner<TT: TableTypes = DefaultTables> {
     pub(crate) state: Arc<RwLock<DbState>>,
     pub(crate) settings: Settings,
-    pub(crate) table_store: Arc<TableStore>,
+    pub(crate) table_store: Arc<TableStore<TT>>,
     pub(crate) memtable_flusher: Arc<MemtableFlusher>,
-    pub(crate) write_notifier: SafeSender<BatchWriterMessage>,
+    pub(crate) write_notifier: SafeSender<BatchWriterMessage<TT>>,
     pub(crate) db_stats: DbStats,
     /// Kept alive so the underlying `MetricsRecorder` is not dropped while
     /// metric handles in `DbStats` (and other stats structs) are still in use.
@@ -103,7 +104,7 @@ pub(crate) struct DbInner {
     pub(crate) rand: Arc<DbRand>,
     pub(crate) oracle: Arc<DbOracle>,
     pub(crate) flush_merge_operator: Option<MergeOperatorType>,
-    pub(crate) reader: Reader,
+    pub(crate) reader: Reader<TT>,
     /// [`wal_observer`] inspects the status of WAL buffer. The WAL buffer itself is owned by
     /// the batch write task.
     pub(crate) wal_observer: DbWalObserver,
@@ -119,15 +120,15 @@ pub(crate) struct DbInner {
     pub(crate) segment_extractor: Option<Arc<dyn PrefixExtractor>>,
 }
 
-impl DbInner {
+impl<TT: TableTypes> DbInner<TT> {
     pub(crate) async fn new(
         settings: Settings,
         system_clock: Arc<dyn SystemClock>,
         rand: Arc<DbRand>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         manifest: DirtyObject<Manifest>,
         memtable_flusher: Arc<MemtableFlusher>,
-        write_notifier: SafeSender<BatchWriterMessage>,
+        write_notifier: SafeSender<BatchWriterMessage<TT>>,
         wal_observer: Box<dyn WalObserver>,
         recorder: MetricsRecorderHelper,
         fp_registry: Arc<FailPointRegistry>,
@@ -154,7 +155,7 @@ impl DbInner {
         let state = Arc::new(RwLock::new(db_state));
 
         let db_stats = DbStats::new(&recorder);
-        let wal_enabled = DbInner::wal_enabled_in_options(&settings);
+        let wal_enabled = Self::wal_enabled_in_options(&settings);
         let flush_merge_operator = merge_operator.clone().map(|merge_operator| {
             instrument_merge_operator(
                 merge_operator,
@@ -231,7 +232,7 @@ impl DbInner {
         range: BytesRange,
         options: &ScanOptions,
         prefix: Option<Bytes>,
-    ) -> Result<DbIterator, SlateDBError> {
+    ) -> Result<DbIteratorImpl<TT>, SlateDBError> {
         self.check_closed()?;
         let db_state = self.state.read().view();
         self.reader
@@ -252,7 +253,7 @@ impl DbInner {
         &self,
         prefix: Bytes,
         options: &ScanOptions,
-    ) -> Result<DbRecencyIterator, SlateDBError> {
+    ) -> Result<DbRecencyIteratorImpl<TT>, SlateDBError> {
         self.check_closed()?;
         let db_state = self.state.read().view();
         self.reader
@@ -272,7 +273,7 @@ impl DbInner {
         &self,
         batch: WriteBatch,
         options: &WriteOptions,
-        txn: Option<DbTransaction>,
+        txn: Option<DbTransactionImpl<TT>>,
     ) -> Result<WriteHandle, SlateDBError> {
         self.db_stats.write_batch_count.increment(1);
         self.db_stats.write_ops.increment(batch.op_count() as u64);
@@ -566,13 +567,26 @@ impl DbInner {
     }
 }
 
-#[derive(Clone)]
-pub struct Db {
-    pub(crate) inner: Arc<DbInner>,
+/// A database handle. `C` is the cache type, and `B` is the block transformer type.
+/// The methods are on [`DbImpl`].
+pub type Db<C = crate::db_cache::DefaultDbCache, B = crate::format::sst::NoBlockTransformer> =
+    DbImpl<crate::tablestore::Tables<crate::db_cache::DbCacheWrapper<C>, B>>;
+
+pub struct DbImpl<TT: TableTypes = DefaultTables> {
+    pub(crate) inner: Arc<DbInner<TT>>,
     task_executor: Arc<MessageHandlerExecutor>,
 }
 
-impl Db {
+impl<TT: TableTypes> Clone for DbImpl<TT> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            task_executor: self.task_executor.clone(),
+        }
+    }
+}
+
+impl DbImpl {
     /// Open a new database with default options.
     ///
     /// ## Arguments
@@ -635,7 +649,9 @@ impl Db {
     pub fn builder<P: Into<Path>>(path: P, object_store: Arc<dyn ObjectStore>) -> DbBuilder<P> {
         DbBuilder::new(path, object_store)
     }
+}
 
+impl<TT: TableTypes> DbImpl<TT> {
     /// Close the database.
     ///
     /// ## Returns
@@ -760,9 +776,9 @@ impl Db {
     ///     Ok(())
     /// }
     /// ```
-    pub fn snapshot(&self) -> Result<Arc<DbSnapshot>, crate::Error> {
+    pub fn snapshot(&self) -> Result<Arc<DbSnapshotImpl<TT>>, crate::Error> {
         self.inner.check_closed()?;
-        let snapshot = DbSnapshot::new(self.inner.clone(), None);
+        let snapshot = DbSnapshotImpl::new(self.inner.clone(), None);
         Ok(snapshot)
     }
 
@@ -938,7 +954,7 @@ impl Db {
     ///     Ok(())
     /// }
     /// ```
-    pub async fn scan<T>(&self, range: T) -> Result<DbIterator, crate::Error>
+    pub async fn scan<T>(&self, range: T) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -981,7 +997,7 @@ impl Db {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1048,7 +1064,7 @@ impl Db {
         &self,
         prefix: P,
         subrange: T,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1106,7 +1122,7 @@ impl Db {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1223,7 +1239,7 @@ impl Db {
     pub async fn scan_prefix_by_recency<P>(
         &self,
         prefix: P,
-    ) -> Result<DbRecencyIterator, crate::Error>
+    ) -> Result<DbRecencyIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
     {
@@ -1287,7 +1303,7 @@ impl Db {
         &self,
         prefix: P,
         options: &ScanOptions,
-    ) -> Result<DbRecencyIterator, crate::Error>
+    ) -> Result<DbRecencyIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
     {
@@ -1840,16 +1856,21 @@ impl Db {
     ///     Ok(())
     /// }
     /// ```
-    pub fn begin(&self, isolation_level: IsolationLevel) -> Result<DbTransaction, crate::Error> {
+    pub fn begin(
+        &self,
+        isolation_level: IsolationLevel,
+    ) -> Result<DbTransactionImpl<TT>, crate::Error> {
         self.inner.check_closed()?;
-        let txn = DbTransaction::new(
+        let txn = DbTransactionImpl::new(
             self.inner.clone(),
             self.inner.txn_manager.clone(),
             isolation_level,
         );
         Ok(txn)
     }
+}
 
+impl DbImpl {
     /// Resolve an object store from a URL.
     ///
     /// URL must not have a path component. This is an artifact of the way `object_store`
@@ -1918,13 +1939,15 @@ impl Db {
     }
 }
 
-impl DbReadOps for Db {
+impl<TT: TableTypes> DbReadOps for DbImpl<TT> {
+    type Tables = TT;
+
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
         options: &ReadOptions,
     ) -> Result<Option<Bytes>, crate::Error> {
-        Db::get_with_options(self, key, options).await
+        DbImpl::get_with_options(self, key, options).await
     }
 
     async fn get_key_value_with_options<K: AsRef<[u8]> + Send>(
@@ -1932,18 +1955,18 @@ impl DbReadOps for Db {
         key: K,
         options: &ReadOptions,
     ) -> Result<Option<KeyValue>, crate::Error> {
-        Db::get_key_value_with_options(self, key, options).await
+        DbImpl::get_key_value_with_options(self, key, options).await
     }
 
     async fn scan_with_options<T>(
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
-        Db::scan_with_options(self, range, options).await
+        DbImpl::scan_with_options(self, range, options).await
     }
 
     async fn scan_prefix_with_options<P, T>(
@@ -1951,16 +1974,16 @@ impl DbReadOps for Db {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
     {
-        Db::scan_prefix_with_options(self, prefix, subrange, options).await
+        DbImpl::scan_prefix_with_options(self, prefix, subrange, options).await
     }
 }
 
-impl DbMetadataOps for Db {
+impl<TT: TableTypes> DbMetadataOps for DbImpl<TT> {
     fn manifest(&self) -> VersionedManifest {
         self.inner.manifest()
     }
@@ -1974,8 +1997,8 @@ impl DbMetadataOps for Db {
     }
 }
 
-impl DbWriteOps for Db {
-    type Transaction = DbTransaction;
+impl<TT: TableTypes> DbWriteOps for DbImpl<TT> {
+    type Transaction = DbTransactionImpl<TT>;
 
     async fn put_with_options<K, V>(
         &self,
@@ -1988,7 +2011,7 @@ impl DbWriteOps for Db {
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send,
     {
-        Db::put_with_options(self, key, value, put_opts, write_opts).await
+        DbImpl::put_with_options(self, key, value, put_opts, write_opts).await
     }
 
     async fn delete_with_options<K: AsRef<[u8]> + Send>(
@@ -1996,7 +2019,7 @@ impl DbWriteOps for Db {
         key: K,
         options: &WriteOptions,
     ) -> Result<WriteHandle, crate::Error> {
-        Db::delete_with_options(self, key, options).await
+        DbImpl::delete_with_options(self, key, options).await
     }
 
     async fn merge_with_options<K, V>(
@@ -2010,7 +2033,7 @@ impl DbWriteOps for Db {
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send,
     {
-        Db::merge_with_options(self, key, value, merge_opts, write_opts).await
+        DbImpl::merge_with_options(self, key, value, merge_opts, write_opts).await
     }
 
     async fn write_with_options(
@@ -2018,23 +2041,26 @@ impl DbWriteOps for Db {
         batch: WriteBatch,
         options: &WriteOptions,
     ) -> Result<WriteHandle, crate::Error> {
-        Db::write_with_options(self, batch, options).await
+        DbImpl::write_with_options(self, batch, options).await
     }
 
     async fn flush(&self) -> Result<(), crate::Error> {
-        Db::flush(self).await
+        DbImpl::flush(self).await
     }
 
     async fn flush_with_options(&self, options: FlushOptions) -> Result<(), crate::Error> {
-        Db::flush_with_options(self, options).await
+        DbImpl::flush_with_options(self, options).await
     }
 
-    fn begin(&self, isolation_level: IsolationLevel) -> Result<DbTransaction, crate::Error> {
-        Db::begin(self, isolation_level)
+    fn begin(
+        &self,
+        isolation_level: IsolationLevel,
+    ) -> Result<DbTransactionImpl<TT>, crate::Error> {
+        DbImpl::begin(self, isolation_level)
     }
 }
 
-impl Db {
+impl<TT: TableTypes> DbImpl<TT> {
     /// See [`DbMetadataOps::manifest`].
     pub fn manifest(&self) -> VersionedManifest {
         <Self as DbMetadataOps>::manifest(self)
@@ -2051,7 +2077,7 @@ impl Db {
     }
 }
 
-impl DbCacheManagerOps for Db {
+impl<TT: TableTypes> DbCacheManagerOps for DbImpl<TT> {
     async fn warm_sst(
         &self,
         sst_id: SsTableId,
@@ -2266,6 +2292,8 @@ mod tests {
     use crate::seq_tracker::FindOption;
     use crate::sst_iter::{SstIterator, SstIteratorOptions};
     use crate::tablestore::TableStoreKind;
+    use crate::tablestore::Tables;
+    use crate::tablestore::{DefaultTables, TableTypes};
     use crate::test_utils::{
         assert_iterator, lookup_merge_operator_operands, GatedObjectStore,
         OnDemandCompactionSchedulerSupplier, StringConcatMergeOperator,
@@ -3234,7 +3262,7 @@ mod tests {
         filter_policies: Vec<Arc<dyn crate::filter_policy::FilterPolicy>>,
         metrics_recorder: Arc<DefaultMetricsRecorder>,
         max_sst_size: Option<usize>,
-    ) -> Db {
+    ) -> DbImpl {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut compactor_options = fast_compactor_options();
         if let (Some(max_sst_size), Some(worker)) = (max_sst_size, &mut compactor_options.worker) {
@@ -3258,7 +3286,7 @@ mod tests {
 
     /// Flushes the memtable to L0 and waits until the compactor has turned it
     /// into sorted run number `runs`.
-    async fn flush_and_compact(db: &Db, runs: usize) {
+    async fn flush_and_compact<TT: TableTypes>(db: &DbImpl<TT>, runs: usize) {
         db.flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
         })
@@ -4330,7 +4358,7 @@ mod tests {
         table: &BTreeMap<Bytes, Bytes>,
         db_options: Settings,
         wait_for_durability: bool,
-    ) -> Db {
+    ) -> DbImpl {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let db = Db::builder("/tmp/test_kv_store", object_store)
             .with_settings(db_options)
@@ -4360,9 +4388,9 @@ mod tests {
         }
 
         impl IteratorSupplier for DbHolder {
-            type Iter = DbIterator;
+            type Iter = DbIteratorImpl<DefaultTables>;
 
-            async fn iterator(&self) -> DbIterator {
+            async fn iterator(&self) -> DbIteratorImpl<DefaultTables> {
                 let range = BytesRange::new_empty();
                 self.db
                     .inner
@@ -4378,9 +4406,9 @@ mod tests {
             ) -> impl Future<Output = Result<Option<KeyValue>, crate::Error>> + Send;
         }
 
-        impl IteratorTrait for DbIterator {
+        impl IteratorTrait for DbIteratorImpl<DefaultTables> {
             async fn next(&mut self) -> Result<Option<KeyValue>, crate::Error> {
-                DbIterator::next(self).await
+                DbIteratorImpl::next(self).await
             }
         }
 
@@ -4397,9 +4425,9 @@ mod tests {
         assert_eq!(next.unwrap(), None);
     }
 
-    async fn assert_records_in_range(
+    async fn assert_records_in_range<TT: TableTypes>(
         table: &BTreeMap<Bytes, Bytes>,
-        db: &Db,
+        db: &DbImpl<TT>,
         scan_options: &ScanOptions,
         range: BytesRange,
     ) {
@@ -4482,8 +4510,8 @@ mod tests {
             )
             .unwrap();
 
-        async fn assert_out_of_bound_seek_returns_invalid_argument(
-            db: &Db,
+        async fn assert_out_of_bound_seek_returns_invalid_argument<TT: TableTypes>(
+            db: &DbImpl<TT>,
             rng: &mut TestRng,
             arbitrary_key: Bytes,
         ) {
@@ -4540,9 +4568,9 @@ mod tests {
             )
             .unwrap();
 
-        async fn assert_seek_fast_forwards_iterator(
+        async fn assert_seek_fast_forwards_iterator<TT: TableTypes>(
             table: &BTreeMap<Bytes, Bytes>,
-            db: &Db,
+            db: &DbImpl<TT>,
             scan_range: &BytesRange,
             rng: &mut TestRng,
         ) {
@@ -4802,7 +4830,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/tmp/test_kv_store");
         let sst_format = SsTableFormat::default();
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store.clone(),
             sst_format,
             path.clone(),
@@ -4905,7 +4933,7 @@ mod tests {
             min_filter_keys: 10,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store.clone(),
             sst_format,
             path,
@@ -5109,7 +5137,7 @@ mod tests {
             min_filter_keys: 10,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             object_store.clone(),
             sst_format,
             path,
@@ -5446,8 +5474,8 @@ mod tests {
             ..Default::default()
         };
 
-        async fn put_with_timestamp(
-            db: &Db,
+        async fn put_with_timestamp<TT: TableTypes>(
+            db: &DbImpl<TT>,
             system_clock: &Arc<MockSystemClock>,
             idx: usize,
             write_options: &WriteOptions,
@@ -5935,7 +5963,10 @@ mod tests {
     }
 
     /// Offsets and unpadded lengths of every block in `handle`.
-    async fn block_layout(db: &Db, handle: &SsTableHandle) -> Vec<(u64, u64)> {
+    async fn block_layout<TT: TableTypes>(
+        db: &DbImpl<TT>,
+        handle: &SsTableHandle,
+    ) -> Vec<(u64, u64)> {
         let index = db
             .inner
             .table_store
@@ -5962,7 +5993,11 @@ mod tests {
     ///
     /// The last block ends where the filter starts, so every block is
     /// checked, and the data section as a whole must end on a boundary.
-    async fn assert_sst_is_padded(db: &Db, handle: &SsTableHandle, alignment: u64) -> usize {
+    async fn assert_sst_is_padded<TT: TableTypes>(
+        db: &DbImpl<TT>,
+        handle: &SsTableHandle,
+        alignment: u64,
+    ) -> usize {
         let layout = block_layout(db, handle).await;
         let data_end = if handle.info.filter_len > 0 {
             handle.info.filter_offset
@@ -5993,7 +6028,10 @@ mod tests {
     /// Asserts no block of `handle` records a length, which only padded
     /// blocks do. Returns the number of blocks it checked, as
     /// `assert_sst_is_padded` does.
-    async fn assert_sst_is_unpadded(db: &Db, handle: &SsTableHandle) -> usize {
+    async fn assert_sst_is_unpadded<TT: TableTypes>(
+        db: &DbImpl<TT>,
+        handle: &SsTableHandle,
+    ) -> usize {
         let layout = block_layout(db, handle).await;
         for (i, (_, encoded_len)) in layout.iter().enumerate() {
             assert_eq!(*encoded_len, 0, "block {i} is padded");
@@ -7521,7 +7559,11 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = "/tmp/test_kv_store";
 
-        async fn do_put(db: &Db, key: &[u8], val: &[u8]) -> Result<WriteHandle, crate::Error> {
+        async fn do_put<TT: TableTypes>(
+            db: &DbImpl<TT>,
+            key: &[u8],
+            val: &[u8],
+        ) -> Result<WriteHandle, crate::Error> {
             let handle = db
                 .put_with_options(key, val, &PutOptions::default(), &WriteOptions::default())
                 .await?;
@@ -9242,7 +9284,7 @@ mod tests {
 
         // Build a read-only TableStore sharing the same underlying object store
         // and assert that the referenced L0 SST still exists.
-        let table_store = TableStore::new(
+        let table_store = TableStore::<Tables>::new(
             object_store.clone(),
             SsTableFormat::default(),
             path.clone(),
@@ -11887,7 +11929,7 @@ mod tests {
 
     /// Helper: collect the segment prefix list from `db`'s in-memory
     /// manifest snapshot.
-    fn segment_prefixes(db: &Db) -> Vec<Bytes> {
+    fn segment_prefixes<TT: TableTypes>(db: &DbImpl<TT>) -> Vec<Bytes> {
         let guard = db.inner.state.read();
         let cow = guard.state();
         cow.core()
@@ -12389,7 +12431,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_db_reader_cache_scoping() {
-        use crate::db_cache::{DbCache, SplitCache};
+        use crate::db_cache::SplitCache;
 
         // Create two separate databases
         let object_store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -12415,7 +12457,7 @@ mod tests {
         db_b.close().await.unwrap();
 
         // Create a shared cache
-        let shared_cache: Arc<dyn DbCache> = Arc::new(SplitCache::new().build());
+        let shared_cache = Arc::new(SplitCache::new().build());
 
         // Open both databases as readers with the shared cache
         let reader_a = DbReaderBuilder::new("/tmp/test_reader_cache_a", object_store_a)
@@ -12478,7 +12520,7 @@ mod tests {
             CachedEntry::with_block(&builder.build().unwrap())
         }
 
-        async fn open_shared_cache(path: &std::path::Path) -> Arc<dyn DbCache> {
+        async fn open_shared_cache(path: &std::path::Path) -> Arc<FoyerHybridCache> {
             let hybrid = HybridCacheBuilder::new()
                 .with_name("shared_hybrid")
                 .memory(1024 * 1024)

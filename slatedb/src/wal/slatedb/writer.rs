@@ -1,3 +1,4 @@
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,10 +48,10 @@ pub(crate) const WAL_BUFFER_TASK_NAME: &str = "wal_writer";
 ///   guaranteed to be written atomically to the same WAL file.
 /// - Fatal errors during flush operations are stored internally and propagated to all subsequent
 ///   operations. The manager becomes unusable after encountering a fatal error.
-pub(crate) struct SlateDbWalWriter {
+pub(crate) struct SlateDbWalWriter<B: BlockTransformer = NoBlockTransformer> {
     inner: Arc<parking_lot::RwLock<SlateDbWalWriterInner>>,
     stats: Arc<WalBufferStats>,
-    table_store: Arc<WalTableStore>,
+    table_store: Arc<WalTableStore<B>>,
     max_wal_bytes_size: usize,
     max_wal_flushes_before_l0_flush: u64,
     /// The largest flush_epoch for which a size-triggered flush request has been
@@ -106,12 +107,12 @@ struct WalBufferIterator {
     entries: std::vec::IntoIter<RowEntry>,
 }
 
-impl SlateDbWalWriter {
+impl<B: BlockTransformer> SlateDbWalWriter<B> {
     pub(crate) async fn start_new(
         closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
         recorder: &MetricsRecorderHelper,
         last_flushed_wal_id: u64,
-        table_store: Arc<WalTableStore>,
+        table_store: Arc<WalTableStore<B>>,
         max_wal_bytes_size: usize,
         max_wal_flushes_before_l0_flush: u64,
         max_flush_interval: Option<Duration>,
@@ -201,7 +202,7 @@ impl SlateDbWalWriter {
     }
 }
 
-impl WalWriter for SlateDbWalWriter {
+impl<B: BlockTransformer> WalWriter for SlateDbWalWriter<B> {
     fn status(&self) -> Result<WalStatus, WalStatus> {
         self.inner.read().status(&self.table_store)
     }
@@ -301,7 +302,11 @@ impl SlateDbWalWriterInner {
         Ok(())
     }
 
-    fn needs_flush(&self, table_store: &WalTableStore, max_wal_bytes_size: usize) -> (bool, u64) {
+    fn needs_flush<B: BlockTransformer>(
+        &self,
+        table_store: &WalTableStore<B>,
+        max_wal_bytes_size: usize,
+    ) -> (bool, u64) {
         // check the size of the current wal
         let current_wal_size =
             table_store.estimate_encoded_size(self.current_wal.len(), self.current_wal.size());
@@ -325,7 +330,7 @@ impl SlateDbWalWriterInner {
     }
 
     /// Returns the total size of all unflushed WALs in bytes.
-    fn estimated_bytes(&self, table_store: &WalTableStore) -> usize {
+    fn estimated_bytes<B: BlockTransformer>(&self, table_store: &WalTableStore<B>) -> usize {
         let current_wal_size =
             table_store.estimate_encoded_size(self.current_wal.len(), self.current_wal.size());
         let imm_wal_size = self
@@ -336,7 +341,10 @@ impl SlateDbWalWriterInner {
         current_wal_size + imm_wal_size
     }
 
-    fn status(&self, table_store: &WalTableStore) -> Result<WalStatus, WalStatus> {
+    fn status<B: BlockTransformer>(
+        &self,
+        table_store: &WalTableStore<B>,
+    ) -> Result<WalStatus, WalStatus> {
         let status = self.compute_status(table_store);
         if status.closed_reason.is_none() {
             Ok(status)
@@ -345,7 +353,7 @@ impl SlateDbWalWriterInner {
         }
     }
 
-    fn compute_status(&self, table_store: &WalTableStore) -> WalStatus {
+    fn compute_status<B: BlockTransformer>(&self, table_store: &WalTableStore<B>) -> WalStatus {
         let flushing_wal_entries_count = self
             .immutable_wals
             .iter()
@@ -361,7 +369,11 @@ impl SlateDbWalWriterInner {
         }
     }
 
-    fn mark_closed(&mut self, reason: WalError, table_store: &WalTableStore) -> WalStatus {
+    fn mark_closed<B: BlockTransformer>(
+        &mut self,
+        reason: WalError,
+        table_store: &WalTableStore<B>,
+    ) -> WalStatus {
         self.flush_task_exited_reason = Some(reason);
         self.freeze_current_wal();
         self.immutable_wals.clear();
@@ -493,15 +505,15 @@ impl Debug for WalFlushWork {
     }
 }
 
-struct WalFlushHandler {
+struct WalFlushHandler<B: BlockTransformer = NoBlockTransformer> {
     max_flush_interval: Option<Duration>,
     inner: Arc<parking_lot::RwLock<SlateDbWalWriterInner>>,
-    table_store: Arc<WalTableStore>,
+    table_store: Arc<WalTableStore<B>>,
     stats: Arc<WalBufferStats>,
     listener: Option<wal::WalStatusListener>,
 }
 
-impl WalFlushHandler {
+impl<B: BlockTransformer> WalFlushHandler<B> {
     /// Writes all frozen WALs. If `freeze` is set, the current WAL is frozen first.
     #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
     async fn do_flush(&self, freeze: bool) -> Result<(), SlateDBError> {
@@ -565,7 +577,7 @@ impl WalFlushHandler {
     }
 }
 
-impl MessageHandler<WalFlushWork> for WalFlushHandler {
+impl<B: BlockTransformer> MessageHandler<WalFlushWork> for WalFlushHandler<B> {
     type Notifier = crate::dispatcher::NoNotifier;
 
     fn tickers(&mut self) -> Vec<MessageTickerDef<WalFlushWork>> {
@@ -640,12 +652,12 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
 
 /// Interface for getting information about the current state of the Wal
 #[derive(Clone)]
-struct SlateDbWalObserver {
+struct SlateDbWalObserver<B: BlockTransformer = NoBlockTransformer> {
     inner: Arc<parking_lot::RwLock<SlateDbWalWriterInner>>,
-    table_store: Arc<WalTableStore>,
+    table_store: Arc<WalTableStore<B>>,
 }
 
-impl wal::WalObserver for SlateDbWalObserver {
+impl<B: BlockTransformer> wal::WalObserver for SlateDbWalObserver<B> {
     /// Gets information about the Wal buffer's current state
     fn status(&self) -> Result<WalStatus, WalStatus> {
         self.inner.read().status(self.table_store.as_ref())

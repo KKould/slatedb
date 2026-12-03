@@ -1,3 +1,4 @@
+use crate::db_iter::DbIteratorImpl;
 use bytes::Bytes;
 use std::future::Future;
 use uuid::Uuid;
@@ -14,7 +15,6 @@ use crate::db_status::DbStatus;
 use crate::manifest::VersionedManifest;
 use crate::transaction_manager::IsolationLevel;
 use crate::types::KeyValue;
-use crate::DbIterator;
 
 /// Trait for read-only database operations.
 ///
@@ -22,6 +22,9 @@ use crate::DbIterator;
 /// and can be implemented by `Db`, `DbReader` and `DbSnapshot`
 /// to provide a unified interface for read-only operations.
 pub trait DbReadOps {
+    /// The table types of the iterators that this handle returns.
+    type Tables: crate::tablestore::TableTypes;
+
     /// Get a value from the database with default read options.
     ///
     /// The `Bytes` object returned contains a slice of an entire
@@ -138,7 +141,10 @@ pub trait DbReadOps {
     ///
     /// ## Returns
     /// - `Result<DbIterator, Error>`: An iterator with the results of the scan
-    fn scan<T>(&self, range: T) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
+    fn scan<T>(
+        &self,
+        range: T,
+    ) -> impl Future<Output = Result<DbIteratorImpl<Self::Tables>, crate::Error>> + Send
     where
         Self: Sync,
         T: ByteRangeBounds + Send,
@@ -163,7 +169,7 @@ pub trait DbReadOps {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
+    ) -> impl Future<Output = Result<DbIteratorImpl<Self::Tables>, crate::Error>> + Send
     where
         T: ByteRangeBounds + Send;
 
@@ -185,7 +191,7 @@ pub trait DbReadOps {
         &self,
         prefix: P,
         subrange: T,
-    ) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
+    ) -> impl Future<Output = Result<DbIteratorImpl<Self::Tables>, crate::Error>> + Send
     where
         Self: Sync,
         P: AsRef<[u8]> + Send,
@@ -214,7 +220,7 @@ pub trait DbReadOps {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
+    ) -> impl Future<Output = Result<DbIteratorImpl<Self::Tables>, crate::Error>> + Send
     where
         Self: Sync,
         P: AsRef<[u8]> + Send,

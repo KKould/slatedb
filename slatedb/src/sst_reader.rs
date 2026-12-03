@@ -32,7 +32,8 @@
 //!     .await?;
 //!
 //!     let manifest = db.manifest();
-//!     let reader = SstReader::new(path, object_store, None, None);
+//!     // No cache and no block transformer.
+//!     let reader: SstReader = SstReader::new(path, object_store, None, None);
 //!
 //!     // Inspect L0 SSTs
 //!     for view in manifest.l0() {
@@ -62,20 +63,25 @@ use crate::iter::IterationOrder;
 use crate::partitioned_keyspace::{partition_point, RangePartitionedKeySpace};
 use crate::read_trace::ReadTrace;
 use crate::sst_stats::SstStats;
-use crate::tablestore::{TableStore, TableStoreKind};
+use crate::tablestore::{TableStore, TableStoreKind, TableTypes, Tables};
 use crate::types::RowEntry;
 use crate::IdentifiedObjectMetadata;
+
+/// A reader for compacted SSTs. `C` is the cache type, and `B` is the block transformer
+/// type. The methods are on [`SstReaderImpl`].
+pub type SstReader<C = crate::db_cache::NoDbCache, B = crate::format::sst::NoBlockTransformer> =
+    SstReaderImpl<Tables<C, B>>;
 
 /// Opens compacted SST files for read-only inspection.
 ///
 /// `SstReader` wraps the read-only functionality needed to open individual
 /// SSTs and inspect their metadata, stats, and index data. SST paths are
 /// resolved as `{root}/compacted/{ulid}.sst`.
-pub struct SstReader {
-    table_store: Arc<TableStore>,
+pub struct SstReaderImpl<T: TableTypes = Tables> {
+    table_store: Arc<TableStore<T>>,
 }
 
-impl SstReader {
+impl<C: DbCache, B: BlockTransformer> SstReaderImpl<Tables<C, B>> {
     /// Creates a new SST reader for the database at the given path.
     ///
     /// The `object_store` should point at the same store used by the `Db`.
@@ -85,12 +91,12 @@ impl SstReader {
     pub fn new<P: Into<Path>>(
         root_path: P,
         object_store: Arc<dyn ObjectStore>,
-        cache: Option<Arc<dyn DbCache>>,
-        block_transformer: Option<Arc<dyn BlockTransformer>>,
+        cache: Option<Arc<C>>,
+        block_transformer: Option<Arc<B>>,
     ) -> Self {
         let sst_format = SsTableFormat {
             block_transformer,
-            ..SsTableFormat::default()
+            ..SsTableFormat::with_defaults()
         };
         let table_store = Arc::new(TableStore::new(
             object_store,
@@ -102,7 +108,9 @@ impl SstReader {
         ));
         Self { table_store }
     }
+}
 
+impl<T: TableTypes> SstReaderImpl<T> {
     /// Opens a compacted SST by its ULID.
     ///
     /// This reads the SST footer and metadata from object storage.
@@ -111,12 +119,12 @@ impl SstReader {
     ///
     /// Returns an error if the SST file does not exist (e.g. it was GC'd)
     /// or if there is an issue reading from object storage.
-    pub async fn open(&self, id: Ulid) -> Result<SstFile, crate::Error> {
+    pub async fn open(&self, id: Ulid) -> Result<SstFileImpl<T>, crate::Error> {
         let handle = self
             .table_store
             .open_sst(&SsTableId::from(id), Some(Bytes::new()))
             .await?;
-        Ok(SstFile {
+        Ok(SstFileImpl {
             id,
             handle,
             table_store: Arc::clone(&self.table_store),
@@ -125,9 +133,9 @@ impl SstReader {
 
     /// Creates an `SstFile` from an existing `SsTableHandle` (no I/O needed).
     ///
-    pub fn open_with_handle(&self, handle: SsTableHandle) -> Result<SstFile, crate::Error> {
+    pub fn open_with_handle(&self, handle: SsTableHandle) -> Result<SstFileImpl<T>, crate::Error> {
         let id = handle.id.value();
-        Ok(SstFile {
+        Ok(SstFileImpl {
             id,
             handle,
             table_store: Arc::clone(&self.table_store),
@@ -135,11 +143,15 @@ impl SstReader {
     }
 }
 
+/// One compacted SST. The methods are on [`SstFileImpl`].
+pub type SstFile<C = crate::db_cache::NoDbCache, B = crate::format::sst::NoBlockTransformer> =
+    SstFileImpl<Tables<C, B>>;
+
 /// A single compacted SST file with accessors for metadata, stats, and index.
-pub struct SstFile {
+pub struct SstFileImpl<T: TableTypes = Tables> {
     id: Ulid,
     handle: SsTableHandle,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<T>>,
 }
 
 /// A zero-copy view of an SST's block index.
@@ -205,7 +217,7 @@ impl RangePartitionedKeySpace for SstIndex {
     }
 }
 
-impl SstFile {
+impl<T: TableTypes> SstFileImpl<T> {
     /// Returns the SST's ULID identifier.
     pub fn id(&self) -> Ulid {
         self.id
@@ -333,6 +345,7 @@ impl SstFile {
 mod tests {
     use super::*;
     use crate::config::{FlushOptions, FlushType, PutOptions, SstBlockSize, WriteOptions};
+    use crate::db_cache::NoDbCache;
     use crate::paths::PathResolver;
     use crate::test_utils::StringConcatMergeOperator;
     use crate::types::ValueDeletable;
@@ -392,7 +405,7 @@ mod tests {
     #[tokio::test]
     async fn test_open_and_info() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         assert!(
             !manifest.manifest.core.tree.l0.is_empty(),
@@ -409,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn test_open_with_handle() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -421,7 +434,7 @@ mod tests {
     #[tokio::test]
     async fn test_stats() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -439,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn test_index() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -465,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn test_index_partition_point_matches_slice() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -490,7 +503,7 @@ mod tests {
     #[tokio::test]
     async fn test_block_stats_parallel_to_index() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -516,7 +529,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_block_returns_all_kinds() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -555,7 +568,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_block_out_of_range() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -568,7 +581,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_block_first_key_matches_index() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -585,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn test_metadata() {
         let (store, path, manifest) = setup_db_with_l0().await;
-        let reader = SstReader::new(path, store, None, None);
+        let reader = SstReaderImpl::<Tables>::new(path, store, None, None);
 
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
@@ -602,7 +615,7 @@ mod tests {
     #[tokio::test]
     async fn test_open_missing_sst() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let reader = SstReader::new("/nonexistent", store, None, None);
+        let reader = SstReaderImpl::<Tables>::new("/nonexistent", store, None, None);
 
         let result = reader.open(Ulid::new()).await;
         assert!(result.is_err());
@@ -612,7 +625,6 @@ mod tests {
         key: u8,
     }
 
-    #[async_trait::async_trait]
     impl BlockTransformer for XorTransformer {
         async fn encode(&self, data: Bytes) -> Result<Bytes, crate::Error> {
             let transformed: Vec<u8> = data.iter().map(|b| b ^ self.key).collect();
@@ -628,7 +640,7 @@ mod tests {
     async fn test_stats_with_block_transformer() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = "/test_sst_reader_transformer";
-        let transformer: Arc<dyn BlockTransformer> = Arc::new(XorTransformer { key: 0x42 });
+        let transformer = Arc::new(XorTransformer { key: 0x42 });
 
         // Write data with a block transformer
         let db = Db::builder(path, object_store.clone())
@@ -657,14 +669,19 @@ mod tests {
         db.close().await.unwrap();
 
         // Reading with the correct transformer should succeed
-        let reader = SstReader::new(path, object_store.clone(), None, Some(transformer));
+        let reader = SstReaderImpl::<Tables<NoDbCache, _>>::new(
+            path,
+            object_store.clone(),
+            None,
+            Some(transformer),
+        );
         let view = &manifest.manifest.core.tree.l0[0];
         let sst_file = reader.open_with_handle(view.sst.clone()).unwrap();
         let stats = sst_file.stats().await.unwrap().expect("expected stats");
         assert_eq!(stats.num_puts, 5);
 
         // Reading without the transformer should fail
-        let reader_no_transformer = SstReader::new(path, object_store, None, None);
+        let reader_no_transformer = SstReaderImpl::<Tables>::new(path, object_store, None, None);
         let sst_file = reader_no_transformer
             .open_with_handle(view.sst.clone())
             .unwrap();

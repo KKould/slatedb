@@ -1,3 +1,4 @@
+use crate::tablestore::TableTypes;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use log::{debug, warn};
 use tokio::sync::OnceCell;
 
 use crate::bytes_range::BytesRange;
-use crate::db_cache::CacheTarget;
+use crate::db_cache::{CacheTarget, DbCache};
 use crate::db_state::{SsTableHandle, SsTableId, SsTableView};
 use crate::error::SlateDBError;
 use crate::flatbuffer_types::SsTableIndexOwned;
@@ -35,8 +36,8 @@ fn find_sst<'a>(
     })
 }
 
-pub(crate) async fn warm_sst_impl(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn warm_sst_impl<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     manifest: &ManifestCore,
     sst_id: SsTableId,
     targets: &[CacheTarget],
@@ -92,8 +93,8 @@ pub(crate) async fn warm_sst_impl(
     Ok(())
 }
 
-pub(crate) async fn evict_cached_sst_impl(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn evict_cached_sst_impl<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     manifest: &ManifestCore,
     handle: &SsTableHandle,
     targets: &[CacheTarget],
@@ -116,8 +117,8 @@ pub(crate) async fn evict_cached_sst_impl(
     Ok(())
 }
 
-pub(crate) async fn flush_cache_to_disk_impl(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn flush_cache_to_disk_impl<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
 ) -> Result<(), crate::Error> {
     let Some(cache) = table_store.cache() else {
         debug!("flush_cache_to_disk called on a Db without a block cache configured");
@@ -142,8 +143,8 @@ fn plan_warm_intersections(
         .collect()
 }
 
-async fn warm_data(
-    table_store: &Arc<TableStore>,
+async fn warm_data<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     handle: &SsTableHandle,
     index_cell: &OnceCell<Result<Arc<SsTableIndexOwned>, SlateDBError>>,
     visible_ranges: &[BytesRange],
@@ -185,8 +186,8 @@ async fn warm_data(
     Ok(())
 }
 
-async fn warm_index(
-    table_store: &Arc<TableStore>,
+async fn warm_index<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     handle: &SsTableHandle,
     index_cell: &OnceCell<Result<Arc<SsTableIndexOwned>, SlateDBError>>,
     segment: &Bytes,
@@ -195,8 +196,8 @@ async fn warm_index(
     Ok(())
 }
 
-async fn warm_filters(
-    table_store: &Arc<TableStore>,
+async fn warm_filters<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     handle: &SsTableHandle,
     segment: &Bytes,
 ) -> Result<(), crate::Error> {
@@ -217,8 +218,8 @@ async fn warm_filters(
     Ok(())
 }
 
-async fn warm_stats(
-    table_store: &Arc<TableStore>,
+async fn warm_stats<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     handle: &SsTableHandle,
     segment: &Bytes,
 ) -> Result<(), crate::Error> {
@@ -233,8 +234,8 @@ async fn warm_stats(
     Ok(())
 }
 
-async fn ensure_index(
-    table_store: &Arc<TableStore>,
+async fn ensure_index<TT: TableTypes>(
+    table_store: &Arc<TableStore<TT>>,
     handle: &SsTableHandle,
     index_cell: &OnceCell<Result<Arc<SsTableIndexOwned>, SlateDBError>>,
     segment: &Bytes,
@@ -261,6 +262,7 @@ async fn ensure_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbImpl;
     use std::ops::Bound::Unbounded;
 
     use crate::config::{FlushOptions, FlushType, PutOptions, Settings, WriteOptions};
@@ -273,7 +275,7 @@ mod tests {
 
     const PATH: &str = "/cache_manager_test";
 
-    async fn open_db_single_sst(object_store: Arc<dyn ObjectStore>) -> Db {
+    async fn open_db_single_sst(object_store: Arc<dyn ObjectStore>) -> DbImpl {
         // No l0_sst_size_bytes cap so one flush yields a single SST whose cache
         // we can then inspect in isolation.
         Db::builder(PATH, object_store)
@@ -289,8 +291,8 @@ mod tests {
     /// For each data block in the SST (ordered), returns whether it is
     /// currently present in the block cache. Used by tests to assert cache
     /// population directly instead of going through metrics.
-    async fn cached_block_mask(
-        table_store: &Arc<TableStore>,
+    async fn cached_block_mask<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
         sst_id: SsTableId,
         segment: Bytes,
     ) -> Vec<bool> {
@@ -313,7 +315,11 @@ mod tests {
         mask
     }
 
-    async fn is_key_cached(table_store: &Arc<TableStore>, sst_id: SsTableId, key: &[u8]) -> bool {
+    async fn is_key_cached<TT: TableTypes>(
+        table_store: &Arc<TableStore<TT>>,
+        sst_id: SsTableId,
+        key: &[u8],
+    ) -> bool {
         let handle = table_store
             .open_sst(&sst_id, Some(Bytes::new()))
             .await
@@ -331,7 +337,7 @@ mod tests {
         cache.get_block(&cache_key).await.unwrap().is_some()
     }
 
-    async fn flush_to_l0(db: &Db) {
+    async fn flush_to_l0<TT: TableTypes>(db: &DbImpl<TT>) {
         db.flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
         })
@@ -339,7 +345,7 @@ mod tests {
         .expect("failed to flush memtable");
     }
 
-    async fn write_keys(db: &Db, count: usize) {
+    async fn write_keys<TT: TableTypes>(db: &DbImpl<TT>, count: usize) {
         // Pad values so the resulting SST spans several blocks; otherwise
         // small values pack into a single block and range-scoped warming
         // cannot be distinguished from whole-SST warming.
@@ -361,7 +367,7 @@ mod tests {
         }
     }
 
-    fn first_l0_sst(db: &Db) -> SsTableHandle {
+    fn first_l0_sst<TT: TableTypes>(db: &DbImpl<TT>) -> SsTableHandle {
         let manifest = db.manifest();
         manifest
             .l0()
@@ -577,7 +583,7 @@ mod tests {
     /// Open a DB configured with a 3-byte prefix extractor — every flush of
     /// `key…`-prefixed writes lands entirely in segment `b"key"` rather than
     /// the root tree.
-    async fn open_segmented_db(object_store: Arc<dyn ObjectStore>) -> Db {
+    async fn open_segmented_db(object_store: Arc<dyn ObjectStore>) -> DbImpl {
         Db::builder(PATH, object_store)
             .with_settings(Settings {
                 flush_interval: None,
@@ -592,7 +598,7 @@ mod tests {
     /// Return the id of the first L0 SST in the manifest, walking root tree
     /// then named segments. Used by tests that don't care which tree the
     /// SST lives in.
-    fn first_l0_sst_any_tree(db: &Db) -> SsTableHandle {
+    fn first_l0_sst_any_tree<TT: TableTypes>(db: &DbImpl<TT>) -> SsTableHandle {
         let manifest = db.manifest();
         let sst = manifest
             .core()
@@ -753,8 +759,12 @@ mod tests {
     // Opens a DB whose tiny fixture SST still carries filters (default
     // min_filter_keys=1000 would suppress them), flushes one SST, and evicts
     // its cache entries so meta sections start empty.
-    async fn open_db_with_evicted_meta_sections() -> (Db, SsTableId, SsTableHandle, Arc<dyn DbCache>)
-    {
+    async fn open_db_with_evicted_meta_sections() -> (
+        Db,
+        SsTableId,
+        SsTableHandle,
+        Arc<crate::db_cache::DbCacheWrapper<crate::db_cache::DefaultDbCache>>,
+    ) {
         let os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let db = Db::builder(PATH, os)
             .with_settings(Settings {

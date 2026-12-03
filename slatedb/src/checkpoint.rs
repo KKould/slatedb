@@ -1,5 +1,5 @@
 use crate::config::{CheckpointOptions, CheckpointScope};
-use crate::db::Db;
+use crate::db::DbImpl;
 use crate::error::SlateDBError;
 use crate::memtable_flusher::CheckpointCursor;
 use crate::utils::IdGenerator;
@@ -110,7 +110,7 @@ pub(crate) fn checkpoint_outcome_unknown(id: Uuid) -> SlateDBError {
     SlateDBError::CheckpointOutcomeUnknown(id)
 }
 
-impl Db {
+impl DbImpl {
     /// Starts a checkpoint and returns a handle to it. With [`CheckpointScope::All`], the
     /// checkpoint includes writes that finish before the call starts. It excludes writes that
     /// start after the call returns. Call [`CheckpointHandle::wait`] to wait until the
@@ -167,6 +167,7 @@ mod tests {
     use crate::manifest::Manifest;
     use crate::proptest_util::{rng, sample};
     use crate::sst_iter::{SstIterator, SstIteratorOptions};
+    use crate::tablestore::Tables;
     use crate::tablestore::{TableStore, TableStoreKind};
     use crate::test_utils;
     use bytes::Bytes;
@@ -1266,7 +1267,7 @@ mod tests {
         table_id: &SsTableId,
         kv: (&Bytes, &Bytes),
     ) {
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<Tables>::new(
             Arc::clone(&object_store),
             SsTableFormat::default(),
             path.clone(),

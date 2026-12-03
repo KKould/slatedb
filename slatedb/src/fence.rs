@@ -1,6 +1,7 @@
 use crate::config::EpochClaim;
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::error::SlateDBError;
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use crate::manifest::store::{FenceableManifest, StoredManifest};
 use crate::utils::WatchableOnceCellReader;
 use crate::wal::slatedb::iterator::SlateDbWalIterator;
@@ -15,11 +16,11 @@ use slatedb_common::SystemClock;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(crate) struct WriterFencer<W: WriterInit> {
+pub(crate) struct WriterFencer<W: WriterInit, B: BlockTransformer = NoBlockTransformer> {
     closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
     recorder: MetricsRecorderHelper,
     wal_writer_init_options: SlateDbWalWriterInitOptions,
-    wal_store: Arc<WalTableStore>,
+    wal_store: Arc<WalTableStore<B>>,
     manifest_update_timeout: Duration,
     system_clock: Arc<dyn SystemClock>,
     task_executor: Arc<MessageHandlerExecutor>,
@@ -35,15 +36,16 @@ pub(crate) struct WriterFenceResult<I: WalIterator, Wr: WalWriter> {
 }
 
 /// The replay iterator type of a [`WriterFencer`] that uses `W` as its custom WAL.
-pub(crate) type FencedWalIterator<W> = EitherWal<SlateDbWalIterator, <W as WriterInit>::Iterator>;
+pub(crate) type FencedWalIterator<W, B> =
+    EitherWal<SlateDbWalIterator<B>, <W as WriterInit>::Iterator>;
 /// The WAL writer type of a [`WriterFencer`] that uses `W` as its custom WAL.
-pub(crate) type FencedWalWriter<W> = EitherWal<SlateDbWalWriter, <W as WriterInit>::Writer>;
+pub(crate) type FencedWalWriter<W, B> = EitherWal<SlateDbWalWriter<B>, <W as WriterInit>::Writer>;
 
-impl<W: WriterInit> WriterFencer<W> {
+impl<W: WriterInit, B: BlockTransformer> WriterFencer<W, B> {
     pub(crate) fn new(
         closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
         recorder: MetricsRecorderHelper,
-        wal_store: Arc<WalTableStore>,
+        wal_store: Arc<WalTableStore<B>>,
         settings: &Settings,
         system_clock: Arc<dyn SystemClock>,
         task_executor: Arc<MessageHandlerExecutor>,
@@ -64,7 +66,7 @@ impl<W: WriterInit> WriterFencer<W> {
     fn new_with_fp_handle(
         closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
         recorder: MetricsRecorderHelper,
-        wal_store: Arc<WalTableStore>,
+        wal_store: Arc<WalTableStore<B>>,
         settings: &Settings,
         system_clock: Arc<dyn SystemClock>,
         task_executor: Arc<MessageHandlerExecutor>,
@@ -97,7 +99,8 @@ impl<W: WriterInit> WriterFencer<W> {
         mut self,
         stored_manifest: StoredManifest,
         epoch_claim: EpochClaim,
-    ) -> Result<WriterFenceResult<FencedWalIterator<W>, FencedWalWriter<W>>, SlateDBError> {
+    ) -> Result<WriterFenceResult<FencedWalIterator<W, B>, FencedWalWriter<W, B>>, SlateDBError>
+    {
         let wal_writer_init = match self.wal_writer_init.take() {
             Some(custom) => EitherWal::Custom(custom),
             None => EitherWal::Default(
@@ -142,6 +145,7 @@ mod tests {
         EpochClaim, FlushOptions, FlushType, GarbageCollectorDirectoryOptions,
         GarbageCollectorOptions,
     };
+    use crate::db::DbImpl;
     use crate::dispatcher::MessageHandlerExecutor;
     use crate::error::SlateDBError;
     use crate::fence::WriterFencer;
@@ -156,6 +160,7 @@ mod tests {
     use crate::utils::WatchableOnceCell;
     use crate::wal::slatedb::store::{WalFileId, WalTableStore};
     use crate::wal::{NoCustomWal, WalIterator};
+    use crate::{format::sst::NoBlockTransformer, tablestore::TableTypes};
     use crate::{CloseReason, Db, ErrorKind, Settings};
     use bytes::Bytes;
     use fail_parallel::{fail_point_channel, FailGuard, FailPointRegistry};
@@ -179,7 +184,7 @@ mod tests {
         wal_store: Arc<WalTableStore>,
         fp_registry: Arc<FailPointRegistry>,
         event_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
-        fencer: Option<WriterFencer<NoCustomWal>>,
+        fencer: Option<WriterFencer<NoCustomWal, NoBlockTransformer>>,
         stored_manifest: Option<StoredManifest>,
         data: HashMap<Bytes, Bytes>,
     }
@@ -248,7 +253,7 @@ mod tests {
             }
         }
 
-        async fn fenced_db(&self) -> Db {
+        async fn fenced_db(&self) -> DbImpl {
             // initialize a db with manifest poll interval set to 1hr — long enough
             // that the db won't independently observe the fencer's epoch bump
             // through its background poller while the fencer is paused.
@@ -272,7 +277,7 @@ mod tests {
             panic!("manifest writer did not complete both startup refreshes");
         }
 
-        async fn db(&self) -> Db {
+        async fn db(&self) -> DbImpl {
             let recorder = Arc::new(DefaultMetricsRecorder::new());
             Db::builder(self.path.clone(), self.object_store.clone())
                 .with_settings(test_db_options())
@@ -333,7 +338,7 @@ mod tests {
             );
         }
 
-        async fn put(&mut self, db: &Db, v: u32, expect_fenced: bool) {
+        async fn put<TT: TableTypes>(&mut self, db: &DbImpl<TT>, v: u32, expect_fenced: bool) {
             let k = Bytes::from(format!("k{}", v));
             let v = Bytes::from(format!("v{}", v));
             let result = match db.put(k.as_ref(), v.as_ref()).await {

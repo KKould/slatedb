@@ -27,7 +27,8 @@ use std::time::Duration;
 use rand::{Rng, RngExt};
 use rand_xorshift::XorShiftRng;
 use slatedb::config::WriteOptions;
-use slatedb::{Db, IsolationLevel, WriteBatch};
+use slatedb::db_cache::DbCache;
+use slatedb::{BlockTransformer, Db, IsolationLevel, WriteBatch};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -44,7 +45,7 @@ const STAT_DUMP_LOOKBACK: Duration = Duration::from_secs(60);
 const REPORT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The transaction benchmarker.
-pub struct TransactionBench {
+pub struct TransactionBench<C: DbCache, B: BlockTransformer> {
     key_gen_supplier: Box<dyn Fn() -> Box<dyn KeyGenerator>>,
     val_len: usize,
     write_options: WriteOptions,
@@ -55,10 +56,10 @@ pub struct TransactionBench {
     abort_percentage: u32,
     use_write_batch: bool,
     isolation_level: IsolationLevel,
-    db: Arc<Db>,
+    db: Arc<Db<C, B>>,
 }
 
-impl TransactionBench {
+impl<C: DbCache, B: BlockTransformer> TransactionBench<C, B> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         key_gen_supplier: Box<dyn Fn() -> Box<dyn KeyGenerator>>,
@@ -71,7 +72,7 @@ impl TransactionBench {
         abort_percentage: u32,
         use_write_batch: bool,
         isolation_level: IsolationLevel,
-        db: Arc<Db>,
+        db: Arc<Db<C, B>>,
     ) -> Self {
         Self {
             key_gen_supplier,
@@ -119,7 +120,7 @@ impl TransactionBench {
     }
 }
 
-struct TransactionTask {
+struct TransactionTask<C: DbCache, B: BlockTransformer> {
     key_generator: Box<dyn KeyGenerator>,
     val_len: usize,
     write_options: WriteOptions,
@@ -130,10 +131,10 @@ struct TransactionTask {
     use_write_batch: bool,
     isolation_level: IsolationLevel,
     stats_recorder: Arc<TransactionStatsRecorder>,
-    db: Arc<Db>,
+    db: Arc<Db<C, B>>,
 }
 
-impl TransactionTask {
+impl<C: DbCache, B: BlockTransformer> TransactionTask<C, B> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         key_generator: Box<dyn KeyGenerator>,
@@ -146,7 +147,7 @@ impl TransactionTask {
         use_write_batch: bool,
         isolation_level: IsolationLevel,
         stats_recorder: Arc<TransactionStatsRecorder>,
-        db: Arc<Db>,
+        db: Arc<Db<C, B>>,
     ) -> Self {
         Self {
             key_generator,

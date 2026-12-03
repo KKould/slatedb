@@ -593,6 +593,7 @@ mod tests {
     };
     use crate::db::builder::CloneSourceSpec;
     use crate::db::Db;
+    use crate::db::DbImpl;
     use crate::db_reader::DbReader;
     use crate::error::SlateDBError;
     use crate::iter::IterationOrder;
@@ -601,6 +602,7 @@ mod tests {
     use crate::manifest::{ManifestCore, VersionedManifest};
     use crate::paths::PathResolver;
     use crate::proptest_util::{rng, sample};
+    use crate::tablestore::TableTypes;
     use crate::test_utils;
     use crate::utils::IdGenerator;
     use crate::wal::slatedb::admin::SlateDbWalAdmin;
@@ -844,7 +846,10 @@ mod tests {
         let views = &initial.manifest.core.tree.l0;
         assert_eq!(views.len(), 8);
         assert_eq!(views.iter().map(|v| v.id).collect::<HashSet<_>>().len(), 8);
-        async fn assert_contents(db: &Db, expected: &BTreeMap<Vec<u8>, Vec<u8>>) {
+        async fn assert_contents<TT: TableTypes>(
+            db: &DbImpl<TT>,
+            expected: &BTreeMap<Vec<u8>, Vec<u8>>,
+        ) {
             let mut scan = db.scan(..).await.unwrap();
             let mut actual = BTreeMap::new();
             while let Some(entry) = scan.next().await.unwrap() {
@@ -2154,7 +2159,7 @@ mod tests {
         object_store: Arc<dyn ObjectStore>,
         extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
         settings: Settings,
-    ) -> Db {
+    ) -> DbImpl {
         Db::builder(path.clone(), object_store)
             .with_settings(settings)
             .with_segment_extractor(extractor)
@@ -2210,8 +2215,8 @@ mod tests {
         assert_eq!(actual, want);
     }
 
-    async fn assert_segment_prefix_scan(
-        db: &Db,
+    async fn assert_segment_prefix_scan<TT: TableTypes>(
+        db: &DbImpl<TT>,
         expected: &BTreeMap<Bytes, Bytes>,
         prefix_lo: &'static [u8],
         prefix_hi: &'static [u8],

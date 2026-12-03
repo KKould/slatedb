@@ -1,3 +1,4 @@
+use crate::format::sst::{BlockTransformer, NoBlockTransformer};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,12 +71,12 @@ impl Default for SlateDbWalIteratorOptions {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum WalFileIterator {
+enum WalFileIterator<B: BlockTransformer = NoBlockTransformer> {
     Empty(EmptyIterator),
-    Sst(Box<WalSstIterator>),
+    Sst(Box<WalSstIterator<B>>),
 }
 
-impl WalFileIterator {
+impl<B: BlockTransformer> WalFileIterator<B> {
     async fn next(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
         match self {
             Self::Empty(iter) => iter.next().await,
@@ -91,15 +92,15 @@ impl WalFileIterator {
     }
 }
 
-struct WalRowsCollector {
+struct WalRowsCollector<B: BlockTransformer = NoBlockTransformer> {
     wal_id: u64,
-    iter: WalFileIterator,
+    iter: WalFileIterator<B>,
     rows: Vec<RowEntry>,
     drained: bool,
 }
 
-impl WalRowsCollector {
-    fn new(wal_id: u64, iter: WalFileIterator) -> Self {
+impl<B: BlockTransformer> WalRowsCollector<B> {
+    fn new(wal_id: u64, iter: WalFileIterator<B>) -> Self {
         Self {
             wal_id,
             iter,
@@ -131,8 +132,8 @@ impl WalRowsCollector {
     }
 }
 
-impl From<WalRowsCollector> for WalRows {
-    fn from(reader: WalRowsCollector) -> Self {
+impl<B: BlockTransformer> From<WalRowsCollector<B>> for WalRows {
+    fn from(reader: WalRowsCollector<B>) -> Self {
         assert!(reader.drained);
         WalRows {
             last_consumed_wal_file_id: reader.wal_id,
@@ -141,12 +142,12 @@ impl From<WalRowsCollector> for WalRows {
     }
 }
 
-struct CurrentWalFile {
+struct CurrentWalFile<B: BlockTransformer = NoBlockTransformer> {
     initialized: bool,
-    collector: Option<WalRowsCollector>,
+    collector: Option<WalRowsCollector<B>>,
 }
 
-impl CurrentWalFile {
+impl<B: BlockTransformer> CurrentWalFile<B> {
     fn initial() -> Self {
         Self {
             initialized: false,
@@ -169,7 +170,7 @@ impl CurrentWalFile {
         Ok(Some(collector.into()))
     }
 
-    fn advance(&mut self, collector: WalRowsCollector) {
+    fn advance(&mut self, collector: WalRowsCollector<B>) {
         assert!(!self.initialized);
         self.initialized = true;
         self.collector = Some(collector);
@@ -191,13 +192,13 @@ impl CurrentWalFile {
 /// materialized at a time. For an unbounded end, open tasks poll their assigned
 /// future WAL IDs until the files appear or the manifest proves that a missing
 /// file was truncated.
-pub struct SlateDbWalIterator {
+pub struct SlateDbWalIterator<B: BlockTransformer = NoBlockTransformer> {
     sst_iter_options: WalSstIteratorOptions,
     preload_limit: usize,
     end_bound: WalIteratorEndBound,
-    wal_store: Arc<WalTableStore>,
-    next_files: VecDeque<JoinHandle<Result<WalRowsCollector, WalError>>>,
-    loading_files: VecDeque<Result<WalRowsCollector, WalError>>,
+    wal_store: Arc<WalTableStore<B>>,
+    next_files: VecDeque<JoinHandle<Result<WalRowsCollector<B>, WalError>>>,
+    loading_files: VecDeque<Result<WalRowsCollector<B>, WalError>>,
     next_wal_id: Option<u64>,
     /// The greatest seq returned so far, used to verify that WAL files arrive
     /// with strictly increasing seq ranges.
@@ -205,7 +206,7 @@ pub struct SlateDbWalIterator {
     /// Set once iteration has ended, either because the range was exhausted or
     /// because an error was returned.
     terminal_result: Option<Result<Option<WalRows>, WalError>>,
-    current_file: CurrentWalFile,
+    current_file: CurrentWalFile<B>,
 }
 
 #[derive(Clone)]
@@ -239,12 +240,12 @@ impl std::fmt::Debug for WalIteratorEndBound {
     }
 }
 
-impl SlateDbWalIterator {
+impl<B: BlockTransformer> SlateDbWalIterator<B> {
     pub(crate) fn range(
         from_wal_id: u64,
         to_bound: WalIteratorEndBound,
         options: SlateDbWalIteratorOptions,
-        wal_store: Arc<WalTableStore>,
+        wal_store: Arc<WalTableStore<B>>,
     ) -> Result<Self, SlateDBError> {
         let preload_limit = options.max_fetch_tasks.max(1);
         let sst_iter_options = WalSstIteratorOptions {
@@ -283,11 +284,11 @@ impl SlateDbWalIterator {
 
         self.next_wal_id = next_wal_id.checked_add(1);
 
-        async fn try_open_file_iter(
+        async fn try_open_file_iter<B: BlockTransformer>(
             wal_id: u64,
             sst_iter_options: WalSstIteratorOptions,
-            wal_store: Arc<WalTableStore>,
-        ) -> Result<WalRowsCollector, SlateDBError> {
+            wal_store: Arc<WalTableStore<B>>,
+        ) -> Result<WalRowsCollector<B>, SlateDBError> {
             let sst = match wal_store.open_sst(WalFileId::from(wal_id)).await {
                 Ok(sst) => sst,
                 Err(SlateDBError::EmptySSTable) => {
@@ -307,12 +308,12 @@ impl SlateDbWalIterator {
             ))
         }
 
-        async fn open_file_iter(
+        async fn open_file_iter<B: BlockTransformer>(
             wal_id: u64,
             sst_iter_options: WalSstIteratorOptions,
-            wal_store: Arc<WalTableStore>,
+            wal_store: Arc<WalTableStore<B>>,
             end_bound: WalIteratorEndBound,
-        ) -> Result<WalRowsCollector, WalError> {
+        ) -> Result<WalRowsCollector<B>, WalError> {
             loop {
                 match try_open_file_iter(wal_id, sst_iter_options.clone(), Arc::clone(&wal_store))
                     .await
@@ -353,8 +354,8 @@ impl SlateDbWalIterator {
 
     fn open_task_result(
         end_bound: &WalIteratorEndBound,
-        result: Result<Result<WalRowsCollector, WalError>, task::JoinError>,
-    ) -> Result<WalRowsCollector, WalError> {
+        result: Result<Result<WalRowsCollector<B>, WalError>, task::JoinError>,
+    ) -> Result<WalRowsCollector<B>, WalError> {
         match result {
             Ok(result) => result,
             Err(join_err) => {
@@ -458,7 +459,7 @@ impl SlateDbWalIterator {
     }
 }
 
-impl WalIteratorTrait for SlateDbWalIterator {
+impl<B: BlockTransformer> WalIteratorTrait for SlateDbWalIterator<B> {
     /// Get the next set of writes from the WAL files in the range. Each returned
     /// [`WalRows`] holds the rows of one WAL file; a WAL file with no rows
     /// yields a batch with empty `rows`. A bounded iterator returns `None` once
@@ -508,7 +509,7 @@ impl WalIteratorTrait for SlateDbWalIterator {
     }
 }
 
-impl Drop for SlateDbWalIterator {
+impl<B: BlockTransformer> Drop for SlateDbWalIterator<B> {
     fn drop(&mut self) {
         for task in self.next_files.drain(..) {
             task.abort();
@@ -518,6 +519,7 @@ impl Drop for SlateDbWalIterator {
 
 #[cfg(test)]
 mod tests {
+    use crate::format::sst::NoBlockTransformer;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::time::Duration;
@@ -618,7 +620,7 @@ mod tests {
     async fn should_fail_on_a_wal_shorter_than_a_footer(#[values(1, 10)] len: usize) {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let root = Path::from("/tmp/test_kv_store");
-        let table_store = Arc::new(WalTableStore::new(
+        let table_store = Arc::new(WalTableStore::<NoBlockTransformer>::new(
             Arc::clone(&object_store),
             SsTableFormat::default(),
             root.clone(),

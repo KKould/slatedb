@@ -1,3 +1,4 @@
+use crate::db_iter::DbIteratorImpl;
 use crate::wal::slatedb::reader::SlateDbWalReaderOptions;
 use {
     crate::{
@@ -21,7 +22,7 @@ use {
         oracle::DbReaderOracle,
         prefix_extractor::PrefixExtractor,
         reader::{DbStateReader, Reader, ScanContext},
-        tablestore::TableStore,
+        tablestore::{DefaultTables, TableStore, TableTypes},
         types::KeyValue,
         utils::IdGenerator,
         wal::slatedb::reader::SlateDbWalReader,
@@ -29,7 +30,7 @@ use {
         wal::WalReader as WalReaderTrait,
         wal::{EitherWal, NoCustomWal},
         wal_replay::{WalReplayIterator, WalReplayOptions},
-        Checkpoint, DbCacheManagerOps, DbIterator, DbMetadataOps, DbReadOps,
+        Checkpoint, DbCacheManagerOps, DbMetadataOps, DbReadOps,
     },
     bytes::Bytes,
     futures::stream::BoxStream,
@@ -105,26 +106,34 @@ impl WalReplayEnd {
     }
 }
 
+/// A read-only database handle. `C` is the cache type, `B` is the block transformer
+/// type, and `R` is the WAL reader type. The methods are on [`DbReaderImpl`].
+pub type DbReader<
+    C = crate::db_cache::DefaultDbCache,
+    B = crate::format::sst::NoBlockTransformer,
+    R = NoCustomWal,
+> = DbReaderImpl<R, crate::tablestore::Tables<crate::db_cache::DbCacheWrapper<C>, B>>;
+
 /// Read-only interface for accessing a database from either
 /// the latest persistent state or from an arbitrary checkpoint.
-pub struct DbReader<R: WalReaderTrait = NoCustomWal> {
-    inner: Arc<DbReaderInner<R>>,
+pub struct DbReaderImpl<R: WalReaderTrait = NoCustomWal, TT: TableTypes = DefaultTables> {
+    inner: Arc<DbReaderInner<R, TT>>,
     task_executor: MessageHandlerExecutor,
 }
 
 /// The WAL reader of a [`DbReader`]: SlateDB's reader, or the custom reader `R`.
-type ReaderWal<R> = EitherWal<SlateDbWalReader, Arc<R>>;
+type ReaderWal<R, TT> = EitherWal<SlateDbWalReader<<TT as TableTypes>::Transformer>, Arc<R>>;
 
-struct DbReaderInner<R: WalReaderTrait> {
+struct DbReaderInner<R: WalReaderTrait, TT: TableTypes> {
     manifest_store: Arc<ManifestStore>,
-    table_store: Arc<TableStore>,
-    wal_reader: ReaderWal<R>,
+    table_store: Arc<TableStore<TT>>,
+    wal_reader: ReaderWal<R, TT>,
     options: DbReaderOptions,
     mode: DbReaderMode,
     state: RwLock<Arc<ReaderState>>,
     system_clock: Arc<dyn SystemClock>,
     oracle: Arc<DbReaderOracle>,
-    reader: Reader,
+    reader: Reader<TT>,
     status_manager: DbStatusManager,
     segment_extractor: Option<Arc<dyn PrefixExtractor>>,
     rand: Arc<DbRand>,
@@ -172,11 +181,11 @@ impl From<&ReaderState> for VersionedManifest {
     }
 }
 
-impl<R: WalReaderTrait> DbReaderInner<R> {
+impl<R: WalReaderTrait, TT: TableTypes> DbReaderInner<R, TT> {
     async fn new(
         manifest_store: Arc<ManifestStore>,
-        table_store: Arc<TableStore>,
-        wal_store: Arc<WalTableStore>,
+        table_store: Arc<TableStore<TT>>,
+        wal_store: Arc<WalTableStore<TT::Transformer>>,
         wal_reader: Option<Arc<R>>,
         options: DbReaderOptions,
         mode: DbReaderMode,
@@ -335,7 +344,7 @@ impl<R: WalReaderTrait> DbReaderInner<R> {
         range: BytesRange,
         options: &ScanOptions,
         prefix: Option<Bytes>,
-    ) -> Result<DbIterator, SlateDBError> {
+    ) -> Result<DbIteratorImpl<TT>, SlateDBError> {
         self.check_closed()?;
         let db_state = Arc::clone(&self.state.read());
         self.reader
@@ -503,7 +512,7 @@ impl<R: WalReaderTrait> DbReaderInner<R> {
         manifest: Manifest,
         mut imm_memtable: VecDeque<Arc<ImmutableMemtable>>,
         replay_wals: Option<WalReplayEnd>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         wal_reader: &WR,
         options: &DbReaderOptions,
         segment_extractor: Option<&Arc<dyn PrefixExtractor>>,
@@ -659,7 +668,7 @@ impl<R: WalReaderTrait> DbReaderInner<R> {
     }
 
     async fn replay_wal_into<WR: WalReaderTrait>(
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         wal_reader: &WR,
         reader_options: &DbReaderOptions,
         core: &ManifestCore,
@@ -783,11 +792,11 @@ impl<R: WalReaderTrait> DbReaderInner<R> {
     }
 }
 
-struct ManifestPoller<R: WalReaderTrait> {
-    inner: Arc<DbReaderInner<R>>,
+struct ManifestPoller<R: WalReaderTrait, TT: TableTypes> {
+    inner: Arc<DbReaderInner<R, TT>>,
 }
 
-impl<R: WalReaderTrait> MessageHandler<DbReaderMessage> for ManifestPoller<R> {
+impl<R: WalReaderTrait, TT: TableTypes> MessageHandler<DbReaderMessage> for ManifestPoller<R, TT> {
     type Notifier = crate::dispatcher::NoNotifier;
 
     fn tickers(&mut self) -> Vec<MessageTickerDef<DbReaderMessage>> {
@@ -862,7 +871,7 @@ impl<R: WalReaderTrait> MessageHandler<DbReaderMessage> for ManifestPoller<R> {
     }
 }
 
-impl DbReader {
+impl DbReaderImpl {
     /// Creates a database reader that can read the contents of a database (but cannot write any
     /// data). [`DbReaderMode`] controls whether the reader manages a checkpoint, remains pinned to
     /// a supplied checkpoint, or follows the latest manifest without garbage-collection
@@ -922,7 +931,7 @@ impl DbReader {
     }
 }
 
-impl<R: WalReaderTrait> DbReader<R> {
+impl<R: WalReaderTrait, TT: TableTypes> DbReaderImpl<R, TT> {
     fn validate_options(mode: DbReaderMode, options: &DbReaderOptions) -> Result<(), SlateDBError> {
         if mode != DbReaderMode::ManagedCheckpoint {
             return Ok(());
@@ -947,8 +956,8 @@ impl<R: WalReaderTrait> DbReader<R> {
 
     pub(crate) async fn open_internal(
         manifest_store: Arc<ManifestStore>,
-        table_store: Arc<TableStore>,
-        wal_store: Arc<WalTableStore>,
+        table_store: Arc<TableStore<TT>>,
+        wal_store: Arc<WalTableStore<TT::Transformer>>,
         mode: DbReaderMode,
         wal_reader: Option<Arc<R>>,
         merge_operator: Option<MergeOperatorType>,
@@ -1191,7 +1200,7 @@ impl<R: WalReaderTrait> DbReader<R> {
     ///     Ok(())
     /// }
     /// ```
-    pub async fn scan<T>(&self, range: T) -> Result<DbIterator, crate::Error>
+    pub async fn scan<T>(&self, range: T) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1248,7 +1257,7 @@ impl<R: WalReaderTrait> DbReader<R> {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1279,7 +1288,7 @@ impl<R: WalReaderTrait> DbReader<R> {
         &self,
         prefix: P,
         subrange: T,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1305,7 +1314,7 @@ impl<R: WalReaderTrait> DbReader<R> {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1365,13 +1374,15 @@ impl<R: WalReaderTrait> DbReader<R> {
     }
 }
 
-impl<R: WalReaderTrait> DbReadOps for DbReader<R> {
+impl<R: WalReaderTrait, TT: TableTypes> DbReadOps for DbReaderImpl<R, TT> {
+    type Tables = TT;
+
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
         options: &ReadOptions,
     ) -> Result<Option<Bytes>, crate::Error> {
-        DbReader::get_with_options(self, key, options).await
+        DbReaderImpl::get_with_options(self, key, options).await
     }
 
     async fn get_key_value_with_options<K: AsRef<[u8]> + Send>(
@@ -1379,18 +1390,18 @@ impl<R: WalReaderTrait> DbReadOps for DbReader<R> {
         key: K,
         options: &ReadOptions,
     ) -> Result<Option<KeyValue>, crate::Error> {
-        DbReader::get_key_value_with_options(self, key, options).await
+        DbReaderImpl::get_key_value_with_options(self, key, options).await
     }
 
     async fn scan_with_options<T>(
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
-        DbReader::scan_with_options(self, range, options).await
+        DbReaderImpl::scan_with_options(self, range, options).await
     }
 
     async fn scan_prefix_with_options<P, T>(
@@ -1398,16 +1409,16 @@ impl<R: WalReaderTrait> DbReadOps for DbReader<R> {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIteratorImpl<TT>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
     {
-        DbReader::scan_prefix_with_options(self, prefix, subrange, options).await
+        DbReaderImpl::scan_prefix_with_options(self, prefix, subrange, options).await
     }
 }
 
-impl<R: WalReaderTrait> DbMetadataOps for DbReader<R> {
+impl<R: WalReaderTrait, TT: TableTypes> DbMetadataOps for DbReaderImpl<R, TT> {
     fn manifest(&self) -> VersionedManifest {
         let state = Arc::clone(&self.inner.state.read());
         VersionedManifest::from(state.as_ref())
@@ -1422,7 +1433,7 @@ impl<R: WalReaderTrait> DbMetadataOps for DbReader<R> {
     }
 }
 
-impl<R: WalReaderTrait> DbReader<R> {
+impl<R: WalReaderTrait, TT: TableTypes> DbReaderImpl<R, TT> {
     /// See [`DbMetadataOps::manifest`].
     pub fn manifest(&self) -> VersionedManifest {
         <Self as DbMetadataOps>::manifest(self)
@@ -1439,7 +1450,7 @@ impl<R: WalReaderTrait> DbReader<R> {
     }
 }
 
-impl<R: WalReaderTrait> DbCacheManagerOps for DbReader<R> {
+impl<R: WalReaderTrait, TT: TableTypes> DbCacheManagerOps for DbReaderImpl<R, TT> {
     async fn warm_sst(
         &self,
         sst_id: SsTableId,
@@ -1475,6 +1486,8 @@ impl<R: WalReaderTrait> DbCacheManagerOps for DbReader<R> {
 
 #[cfg(test)]
 mod tests {
+    use crate::db_reader::DbReaderImpl;
+    use crate::tablestore::Tables;
     use crate::wal::slatedb::reader::SlateDbWalReaderOptions;
     use crate::wal::EitherWal;
     use crate::wal::NoCustomWal;
@@ -1667,7 +1680,7 @@ mod tests {
             .await
             .unwrap();
 
-        let reader = DbReader::<NoCustomWal>::open_internal(
+        let reader = DbReaderImpl::<NoCustomWal, Tables>::open_internal(
             test_provider.manifest_store(),
             test_provider.table_store(),
             test_provider.wal_store(),
@@ -2028,7 +2041,7 @@ mod tests {
         .unwrap();
         db.close().await.unwrap();
 
-        let reader = DbReader::<NoCustomWal>::open_internal(
+        let reader = DbReaderImpl::<NoCustomWal, Tables>::open_internal(
             test_provider.manifest_store(),
             test_provider.table_store(),
             test_provider.wal_store(),
@@ -2226,7 +2239,7 @@ mod tests {
 
         // Build DbReaderInner directly instead of DbReader so no spawned poller
         // can race the manual calls to maybe_refresh_checkpoint below.
-        let inner = DbReaderInner::<NoCustomWal>::new(
+        let inner = DbReaderInner::<NoCustomWal, Tables>::new(
             Arc::clone(&manifest_store),
             table_store,
             test_provider.wal_store(),
@@ -2323,7 +2336,7 @@ mod tests {
 
         // Build DbReaderInner directly so no spawned poller can race the
         // manual call to maybe_refresh_checkpoint below.
-        let inner = DbReaderInner::<NoCustomWal>::new(
+        let inner = DbReaderInner::<NoCustomWal, Tables>::new(
             Arc::clone(&manifest_store),
             table_store,
             test_provider.wal_store(),
@@ -2444,17 +2457,18 @@ mod tests {
         core.next_wal_sst_id = 5;
         let status_manager = status_manager_for_core(&core);
 
-        let (last_wal_id, last_committed_seq) = DbReaderInner::<NoCustomWal>::replay_wal_into(
-            Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
-            &DbReaderOptions::default(),
-            &core,
-            &mut into_tables,
-            WalReplayEnd::Manifest,
-            None,
-        )
-        .await
-        .unwrap();
+        let (last_wal_id, last_committed_seq) =
+            DbReaderInner::<NoCustomWal, Tables>::replay_wal_into(
+                Arc::clone(&table_store),
+                &native_wal_reader(&wal_store, &status_manager),
+                &DbReaderOptions::default(),
+                &core,
+                &mut into_tables,
+                WalReplayEnd::Manifest,
+                None,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(last_wal_id, 4);
         assert_eq!(last_committed_seq, 4);
@@ -2492,17 +2506,18 @@ mod tests {
         core.next_wal_sst_id = 3;
         let status_manager = status_manager_for_core(&core);
 
-        let (last_wal_id, last_committed_seq) = DbReaderInner::<NoCustomWal>::replay_wal_into(
-            Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
-            &DbReaderOptions::default(),
-            &core,
-            &mut into_tables,
-            WalReplayEnd::Manifest,
-            None,
-        )
-        .await
-        .unwrap();
+        let (last_wal_id, last_committed_seq) =
+            DbReaderInner::<NoCustomWal, Tables>::replay_wal_into(
+                Arc::clone(&table_store),
+                &native_wal_reader(&wal_store, &status_manager),
+                &DbReaderOptions::default(),
+                &core,
+                &mut into_tables,
+                WalReplayEnd::Manifest,
+                None,
+            )
+            .await
+            .unwrap();
 
         // WAL 2 is missing and ends the iteration, but the rows already replayed
         // from WAL 1 must still be returned.
@@ -2550,17 +2565,18 @@ mod tests {
         };
         let status_manager = status_manager_for_core(&core);
 
-        let (last_wal_id, last_committed_seq) = DbReaderInner::<NoCustomWal>::replay_wal_into(
-            Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
-            &reader_options,
-            &core,
-            &mut into_tables,
-            WalReplayEnd::Manifest,
-            None,
-        )
-        .await
-        .unwrap();
+        let (last_wal_id, last_committed_seq) =
+            DbReaderInner::<NoCustomWal, Tables>::replay_wal_into(
+                Arc::clone(&table_store),
+                &native_wal_reader(&wal_store, &status_manager),
+                &reader_options,
+                &core,
+                &mut into_tables,
+                WalReplayEnd::Manifest,
+                None,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(last_wal_id, 2);
         assert_eq!(last_committed_seq, 3);
@@ -2589,17 +2605,18 @@ mod tests {
         let core = ManifestCore::new();
         let status_manager = status_manager_for_core(&core);
 
-        let (last_wal_id, last_committed_seq) = DbReaderInner::<NoCustomWal>::replay_wal_into(
-            Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
-            &DbReaderOptions::default(),
-            &core,
-            &mut into_tables,
-            WalReplayEnd::Latest,
-            None,
-        )
-        .await
-        .unwrap();
+        let (last_wal_id, last_committed_seq) =
+            DbReaderInner::<NoCustomWal, Tables>::replay_wal_into(
+                Arc::clone(&table_store),
+                &native_wal_reader(&wal_store, &status_manager),
+                &DbReaderOptions::default(),
+                &core,
+                &mut into_tables,
+                WalReplayEnd::Latest,
+                None,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(last_wal_id, 0);
         assert_eq!(last_committed_seq, 0);
@@ -2623,17 +2640,18 @@ mod tests {
         let core = ManifestCore::new();
         let status_manager = status_manager_for_core(&core);
 
-        let (last_wal_id, last_committed_seq) = DbReaderInner::<NoCustomWal>::replay_wal_into(
-            Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
-            &DbReaderOptions::default(),
-            &core,
-            &mut into_tables,
-            WalReplayEnd::Latest,
-            None,
-        )
-        .await
-        .unwrap();
+        let (last_wal_id, last_committed_seq) =
+            DbReaderInner::<NoCustomWal, Tables>::replay_wal_into(
+                Arc::clone(&table_store),
+                &native_wal_reader(&wal_store, &status_manager),
+                &DbReaderOptions::default(),
+                &core,
+                &mut into_tables,
+                WalReplayEnd::Latest,
+                None,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(last_wal_id, 1);
         assert_eq!(last_committed_seq, 1);
@@ -2672,17 +2690,18 @@ mod tests {
         core.next_wal_sst_id = 5;
         let status_manager = status_manager_for_core(&core);
 
-        let (last_wal_id, last_committed_seq) = DbReaderInner::<NoCustomWal>::replay_wal_into(
-            Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
-            &DbReaderOptions::default(),
-            &core,
-            &mut into_tables,
-            WalReplayEnd::Latest,
-            None,
-        )
-        .await
-        .unwrap();
+        let (last_wal_id, last_committed_seq) =
+            DbReaderInner::<NoCustomWal, Tables>::replay_wal_into(
+                Arc::clone(&table_store),
+                &native_wal_reader(&wal_store, &status_manager),
+                &DbReaderOptions::default(),
+                &core,
+                &mut into_tables,
+                WalReplayEnd::Latest,
+                None,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(last_wal_id, 6);
         assert_eq!(last_committed_seq, 10);
@@ -3099,9 +3118,9 @@ mod tests {
             options: DbReaderOptions,
             checkpoint: Option<Uuid>,
             merge_operator: Option<MergeOperatorType>,
-        ) -> Result<DbReader, SlateDBError> {
+        ) -> Result<DbReaderImpl<NoCustomWal, Tables>, SlateDBError> {
             let mode = checkpoint.map_or(DbReaderMode::ManagedCheckpoint, DbReaderMode::Checkpoint);
-            DbReader::open_internal(
+            DbReaderImpl::open_internal(
                 self.manifest_store(),
                 self.table_store(),
                 self.wal_store(),
@@ -3316,7 +3335,7 @@ mod tests {
         );
         let status_manager = status_manager_for_core(&stored_manifest.manifest().core);
         let wal_reader = EitherWal::Default(native_wal_reader(&wal_store, &status_manager));
-        let inner = DbReaderInner::<NoCustomWal> {
+        let inner = DbReaderInner::<NoCustomWal, Tables> {
             manifest_store,
             table_store,
             wal_reader,
@@ -3375,7 +3394,7 @@ mod tests {
     fn build_db_reader_inner(
         test_provider: &TestProvider,
         current_core: &ManifestCore,
-    ) -> DbReaderInner<NoCustomWal> {
+    ) -> DbReaderInner<NoCustomWal, Tables> {
         let manifest_store = test_provider.manifest_store();
         let table_store = test_provider.table_store();
         let wal_store = test_provider.wal_store();

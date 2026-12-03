@@ -11,6 +11,7 @@ use crate::read_trace::ReadTrace;
 use crate::retention_iterator::RetentionIterator;
 use crate::retrying_object_store::RetryingObjectStore;
 use crate::tablestore::EncodedSsTableWriter;
+use crate::tablestore::TableTypes;
 use bytes::Bytes;
 use log::warn;
 use std::collections::BTreeMap;
@@ -34,7 +35,7 @@ row_entry_iterator_enum! {
 /// Tells object storage to discard any part of this SST already
 /// uploaded. If the abort call itself fails, only logs a warning. The
 /// caller returns its original error either way.
-async fn abort_writer(writer: &mut EncodedSsTableWriter) {
+async fn abort_writer<TT: TableTypes>(writer: &mut EncodedSsTableWriter<TT>) {
     if let Err(e) = writer.abort().await {
         warn!("failed to abort sst writer after error [error={:?}]", e);
     }
@@ -132,7 +133,12 @@ impl PendingSstUploads {
         }
     }
 
-    fn close(&mut self, prefix: Bytes, writer: EncodedSsTableWriter, permit: OwnedSemaphorePermit) {
+    fn close<TT: TableTypes>(
+        &mut self,
+        prefix: Bytes,
+        writer: EncodedSsTableWriter<TT>,
+        permit: OwnedSemaphorePermit,
+    ) {
         let cancel = self.cancel.clone();
         let close = async move {
             // Keep the slot until the writer finishes, including its cache writes.
@@ -180,7 +186,7 @@ impl PendingSstUploads {
     }
 }
 
-impl DbInner {
+impl<TT: TableTypes> DbInner<TT> {
     /// Stream one SST per segment that retains entries from this memtable.
     /// Without a segment extractor, all entries belong to the empty prefix.
     ///
@@ -214,7 +220,7 @@ impl DbInner {
         };
         let mut entries = self.iter_imm_table(imm_table, min_retention_seq).await?;
         let mut uploads = PendingSstUploads::new(upload_slots);
-        let mut active: Option<(EncodedSsTableWriter, OwnedSemaphorePermit)> = None;
+        let mut active: Option<(EncodedSsTableWriter<TT>, OwnedSemaphorePermit)> = None;
         let result = async {
             while let Some(entry) = entries.next().await? {
                 while !entry.key.starts_with(prefix.as_ref()) {
@@ -397,6 +403,7 @@ impl DbInner {
 mod tests {
     use crate::block_iterator::BlockIteratorLatest;
     use crate::db::Db;
+    use crate::db::DbImpl;
     use crate::db_state::SsTableHandle;
     use crate::error::SlateDBError;
     use crate::error::SlateDBError::MergeOperatorMissing;
@@ -405,6 +412,7 @@ mod tests {
     use crate::merge_operator::{MERGE_OPERATOR_FLUSH_PATH, MERGE_OPERATOR_READ_PATH};
     use crate::object_store::memory::InMemory;
     use crate::read_trace::ReadTrace;
+    use crate::tablestore::TableTypes;
     use crate::test_utils::{
         lookup_merge_operator_operands, FixedThreeBytePrefixExtractor, StringConcatMergeOperator,
     };
@@ -436,15 +444,15 @@ mod tests {
         prefixes.into_iter().map(|p| (p, Ulid::new())).collect()
     }
 
-    async fn setup_test_db_with_merge_operator() -> Db {
+    async fn setup_test_db_with_merge_operator() -> DbImpl {
         setup_test_db(true).await
     }
 
-    async fn setup_test_db_without_merge_operator() -> Db {
+    async fn setup_test_db_without_merge_operator() -> DbImpl {
         setup_test_db(false).await
     }
 
-    async fn setup_test_db(set_merge_operator: bool) -> Db {
+    async fn setup_test_db(set_merge_operator: bool) -> DbImpl {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let builder = Db::builder("/tmp/test_flush_unsegmented_sst", object_store);
         let builder = if set_merge_operator {
@@ -455,8 +463,8 @@ mod tests {
         builder.build().await.unwrap()
     }
 
-    async fn verify_sst(
-        db: &Db,
+    async fn verify_sst<TT: TableTypes>(
+        db: &DbImpl<TT>,
         sst_handle: &SsTableHandle,
         entries: &[(Bytes, u64, ValueDeletable)],
     ) {
@@ -975,7 +983,7 @@ mod tests {
     async fn setup_test_db_with_extractor(
         path: &str,
         extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
-    ) -> Db {
+    ) -> DbImpl {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         Db::builder(path, object_store)
             .with_segment_extractor(extractor)

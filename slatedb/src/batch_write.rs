@@ -25,6 +25,8 @@
 //! _Note: The `write_batch` loop still holds a lock on the db_state. There can still
 //! be contention between `get`s, which holds a lock, and the write loop._
 
+use crate::db_transaction::DbTransactionImpl;
+use crate::tablestore::{DefaultTables, TableTypes};
 use fail_parallel::fail_point;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
@@ -33,7 +35,6 @@ use tracing::instrument;
 
 use crate::config::WriteOptions;
 use crate::db_state::DbState;
-use crate::db_transaction::DbTransaction;
 use crate::dispatcher::MessageHandler;
 use crate::mem_table::KVTable;
 use crate::memtable_flusher::CheckpointCursor;
@@ -53,9 +54,9 @@ pub(crate) type WriteBatchResult = Result<WriteHandle, SlateDBError>;
 
 /// A message processed by the batch writer event loop.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum BatchWriterMessage {
+pub(crate) enum BatchWriterMessage<TT: TableTypes = DefaultTables> {
     /// Apply a write batch to the WAL and memtable. This may trigger freezing the memtable.
-    WriteBatch(WriteBatchRequest),
+    WriteBatch(WriteBatchRequest<TT>),
     /// Request a deferred WAL flush and optionally freeze the active memtable.
     RequestFlush {
         /// If true, freeze the active memtable.
@@ -72,17 +73,17 @@ pub(crate) enum BatchWriterMessage {
     },
 }
 
-pub(crate) struct WriteBatchRequest {
+pub(crate) struct WriteBatchRequest<TT: TableTypes = DefaultTables> {
     pub(crate) batch: WriteBatch,
     pub(crate) options: WriteOptions,
     pub(crate) done: oneshot::Sender<WriteBatchResult>,
     /// Holds the committing transaction once it is enqueued, ownership
     /// transfers from the caller to the writer. `None` for
     /// non-transactional writes. Fix for #1732.
-    pub(crate) txn: Option<DbTransaction>,
+    pub(crate) txn: Option<DbTransactionImpl<TT>>,
 }
 
-impl std::fmt::Debug for BatchWriterMessage {
+impl<TT: TableTypes> std::fmt::Debug for BatchWriterMessage<TT> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BatchWriterMessage::WriteBatch(WriteBatchRequest { batch, options, .. }) => f
@@ -106,13 +107,13 @@ impl std::fmt::Debug for BatchWriterMessage {
     }
 }
 
-pub(crate) struct WriteBatchEventHandler<W: WalWriter> {
-    db_inner: Arc<DbInner>,
+pub(crate) struct WriteBatchEventHandler<W: WalWriter, TT: TableTypes = DefaultTables> {
+    db_inner: Arc<DbInner<TT>>,
     wal_writer: Option<W>,
 }
 
-impl<W: WalWriter> WriteBatchEventHandler<W> {
-    pub(crate) fn new(db_inner: Arc<DbInner>, wal_writer: Option<W>) -> Self {
+impl<W: WalWriter, TT: TableTypes> WriteBatchEventHandler<W, TT> {
+    pub(crate) fn new(db_inner: Arc<DbInner<TT>>, wal_writer: Option<W>) -> Self {
         Self {
             db_inner,
             wal_writer,
@@ -120,10 +121,12 @@ impl<W: WalWriter> WriteBatchEventHandler<W> {
     }
 }
 
-impl<W: WalWriter> MessageHandler<BatchWriterMessage> for WriteBatchEventHandler<W> {
+impl<W: WalWriter, TT: TableTypes> MessageHandler<BatchWriterMessage<TT>>
+    for WriteBatchEventHandler<W, TT>
+{
     type Notifier = crate::dispatcher::NoNotifier;
 
-    async fn handle(&mut self, message: BatchWriterMessage) -> Result<(), SlateDBError> {
+    async fn handle(&mut self, message: BatchWriterMessage<TT>) -> Result<(), SlateDBError> {
         match message {
             BatchWriterMessage::WriteBatch(WriteBatchRequest {
                 batch,
@@ -190,7 +193,7 @@ impl<W: WalWriter> MessageHandler<BatchWriterMessage> for WriteBatchEventHandler
 
     async fn cleanup(
         &mut self,
-        mut messages: BoxStream<'_, BatchWriterMessage>,
+        mut messages: BoxStream<'_, BatchWriterMessage<TT>>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         let error = result.clone().err().unwrap_or(SlateDBError::Closed);
@@ -220,14 +223,14 @@ impl<W: WalWriter> MessageHandler<BatchWriterMessage> for WriteBatchEventHandler
     }
 }
 
-impl DbInner {
+impl<TT: TableTypes> DbInner<TT> {
     #[allow(clippy::panic)]
     #[instrument(level = "trace", skip_all, fields(batch_size = batch.op_count()))]
     async fn write_batch<W: WalWriter>(
         &self,
         batch: WriteBatch,
         options: &WriteOptions,
-        txn: Option<&DbTransaction>,
+        txn: Option<&DbTransactionImpl<TT>>,
         mut wal_writer: Option<&mut W>,
     ) -> Result<WriteBatchResult, SlateDBError> {
         let _options = options;
@@ -579,6 +582,7 @@ fn check_segment_prefix_antichain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbImpl;
     use crate::object_store::memory::InMemory;
     use crate::wal::test_utils::FakeWalWriter;
     use crate::wal::{WalError, WalObserver, WalStatus};
@@ -947,7 +951,7 @@ mod tests {
     async fn open_db_with_extractor(
         path: &str,
         extractor: Arc<dyn crate::prefix_extractor::PrefixExtractor>,
-    ) -> Db {
+    ) -> DbImpl {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         Db::builder(path, object_store)
             .with_segment_extractor(extractor)

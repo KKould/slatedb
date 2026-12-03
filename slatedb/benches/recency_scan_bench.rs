@@ -44,6 +44,9 @@ use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::Runtime;
 
+type BenchCache = SplitCache<FoyerCache, FoyerCache>;
+type CacheDb = Db<BenchCache>;
+
 const PATH: &str = "/bench/recency";
 const PREFIX_LEN: usize = 6;
 const PREFIXES_PER_GROUP: usize = 100;
@@ -132,7 +135,7 @@ fn filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
     )]
 }
 
-fn cache() -> Arc<SplitCache> {
+fn cache() -> Arc<BenchCache> {
     let cache = |capacity| {
         Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
             max_capacity: capacity,
@@ -187,7 +190,7 @@ async fn open(
     store: Arc<dyn ObjectStore>,
     compactor: bool,
     fp_registry: Arc<FailPointRegistry>,
-) -> Db {
+) -> CacheDb {
     Db::builder(PATH, store)
         .with_settings(settings(compactor))
         .with_db_cache(cache(), 0)
@@ -198,7 +201,7 @@ async fn open(
         .expect("failed to build db")
 }
 
-async fn put_groups(db: &Db, groups: &[Group]) {
+async fn put_groups(db: &CacheDb, groups: &[Group]) {
     for group in groups {
         for prefix_idx in group.prefixes() {
             for key_idx in 0..KEYS_PER_PREFIX {
@@ -209,7 +212,7 @@ async fn put_groups(db: &Db, groups: &[Group]) {
     }
 }
 
-async fn flush(db: &Db) {
+async fn flush(db: &CacheDb) {
     db.flush_with_options(FlushOptions {
         flush_type: FlushType::MemTable,
     })
@@ -217,7 +220,7 @@ async fn flush(db: &Db) {
     .expect("flush failed");
 }
 
-async fn await_sorted_runs(db: &Db, runs: usize) {
+async fn await_sorted_runs(db: &CacheDb, runs: usize) {
     let clock = DefaultSystemClock::new();
     let deadline = clock.now() + TimeDelta::seconds(300);
     loop {
@@ -240,7 +243,7 @@ async fn await_sorted_runs(db: &Db, runs: usize) {
 
 /// Reads the entries of `prefix_idx` by recency, only the first one unless
 /// `all` is set, and returns how many it read.
-async fn read_prefix(db: &Db, prefix_idx: usize, all: bool) -> usize {
+async fn read_prefix(db: &CacheDb, prefix_idx: usize, all: bool) -> usize {
     let mut iter = db
         .scan_prefix_by_recency_with_options(prefix(prefix_idx), &scan_options())
         .await
@@ -263,7 +266,7 @@ async fn read_prefix(db: &Db, prefix_idx: usize, all: bool) -> usize {
 /// Builds the sorted runs, then the L0 SSTs, then the immutable memtables,
 /// then the active memtable, and reads every case once so that all blocks are
 /// cached.
-async fn build_db() -> (Db, Arc<FailPointRegistry>) {
+async fn build_db() -> (CacheDb, Arc<FailPointRegistry>) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let fp_registry = Arc::new(FailPointRegistry::new());
 

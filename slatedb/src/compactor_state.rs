@@ -1352,6 +1352,7 @@ impl CompactorState {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::DbImpl;
     use std::sync::Arc;
     use std::thread::sleep;
     use std::time::Duration;
@@ -2849,7 +2850,7 @@ mod tests {
         assert_eq!(seg.last_compacted_l0_sst_view_id, Some(l0_observed.id));
     }
 
-    fn build_db(os: Arc<dyn ObjectStore>, tokio_handle: &Handle) -> Db {
+    fn build_db(os: Arc<dyn ObjectStore>, tokio_handle: &Handle) -> DbImpl {
         let opts = Settings {
             // The two seeded puts must land in one L0 SST, so this sits
             // between the estimated size of a one entry and a two entry

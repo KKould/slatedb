@@ -2,8 +2,11 @@ use crate::batch::WriteBatchIterator;
 use crate::bytes_range::BytesRange;
 use crate::clock::MonotonicClock;
 use crate::config::{DurabilityLevel, ReadOptions, ScanOptions, TracingOptions};
-use crate::db_iter::{DbRecencyIterator, MemSource, RecencySource, RecencySourceContext};
+use crate::db_iter::DbIteratorImpl;
+use crate::db_iter::DbRecencyIteratorImpl;
+use crate::db_iter::{MemSource, RecencySource, RecencySourceContext};
 use crate::db_stats::DbStats;
+use crate::error::SlateDBError;
 use crate::iter::IterationOrder;
 use crate::manifest::{ManifestCore, Segment};
 use crate::mem_table::{ImmutableMemtable, KVTable};
@@ -12,9 +15,8 @@ use crate::oracle::Oracle;
 use crate::read_trace::ReadTrace;
 use crate::segment_iterator::{build_segment_iter, SegmentIter, SegmentScanContext};
 use crate::sst_iter::SstIteratorOptions;
-use crate::tablestore::TableStore;
+use crate::tablestore::{TableStore, TableTypes, Tables};
 use crate::types::KeyValue;
-use crate::{error::SlateDBError, DbIterator};
 
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -33,14 +35,14 @@ pub(crate) trait DbStateReader {
     fn core(&self) -> &ManifestCore;
 }
 
-struct IteratorSources {
+struct IteratorSources<TT: TableTypes = Tables> {
     write_batch_iter: Option<WriteBatchIterator>,
     mem_iters: Vec<MemSource>,
     /// Single chain over the on-disk LSM state. Each segment's L0 and
     /// sorted-run iterators are merged together inside the chain (see
     /// `SegmentRangeIterator`); the top-level scan path treats the
     /// chain as one merge arm alongside `mem_iters` and `write_batch_iter`.
-    segment_iter: SegmentIter,
+    segment_iter: SegmentIter<TT>,
 }
 
 /// Context for [`Reader::scan_with_options`].
@@ -64,8 +66,8 @@ pub(crate) struct ScanContext<'a> {
     pub(crate) prefix: Option<Bytes>,
 }
 
-pub(crate) struct Reader {
-    pub(crate) table_store: Arc<TableStore>,
+pub(crate) struct Reader<TT: TableTypes = Tables> {
+    pub(crate) table_store: Arc<TableStore<TT>>,
     pub(crate) db_stats: DbStats,
     #[allow(dead_code)] // unused during DST
     pub(crate) mono_clock: Arc<MonotonicClock>,
@@ -73,9 +75,9 @@ pub(crate) struct Reader {
     pub(crate) read_merge_operator: Option<MergeOperatorType>,
 }
 
-impl Reader {
+impl<TT: TableTypes> Reader<TT> {
     pub(crate) fn new(
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<TT>>,
         db_stats: DbStats,
         mono_clock: Arc<MonotonicClock>,
         oracle: Arc<dyn Oracle>,
@@ -175,7 +177,7 @@ impl Reader {
         max_parallel: usize,
         max_seq: Option<u64>,
         read_trace: ReadTrace,
-    ) -> Result<IteratorSources, SlateDBError> {
+    ) -> Result<IteratorSources<TT>, SlateDBError> {
         let mem_iters =
             Self::build_memtable_iters(range, db_state, sst_iter_options.order, read_trace.clone());
 
@@ -286,7 +288,7 @@ impl Reader {
             )
             .await?;
 
-        let mut iterator = DbIterator::new(
+        let mut iterator = DbIteratorImpl::new(
             range,
             write_batch_iter,
             mem_iters,
@@ -329,7 +331,7 @@ impl Reader {
         range: BytesRange,
         options: &ScanOptions,
         ctx: ScanContext<'_>,
-    ) -> Result<DbIterator, SlateDBError> {
+    ) -> Result<DbIteratorImpl<TT>, SlateDBError> {
         let read_trace = Self::read_trace(options.tracing_options.as_ref());
         let read = self.scan_with_options_inner(range, options, ctx, read_trace.clone());
         read.instrument(read_trace.read_span()).await
@@ -341,7 +343,7 @@ impl Reader {
         options: &ScanOptions,
         ctx: ScanContext<'_>,
         read_trace: ReadTrace,
-    ) -> Result<DbIterator, SlateDBError> {
+    ) -> Result<DbIteratorImpl<TT>, SlateDBError> {
         self.db_stats.scan_requests.increment(1);
         let max_seq = self.prepare_max_seq(ctx.max_seq, options.durability_filter, options.dirty);
 
@@ -384,7 +386,7 @@ impl Reader {
             )
             .await?;
 
-        DbIterator::new(
+        DbIteratorImpl::new(
             range,
             write_batch_iter,
             mem_iters,
@@ -416,7 +418,7 @@ impl Reader {
         prefix: Bytes,
         options: &ScanOptions,
         db_state: &(dyn DbStateReader + Sync),
-    ) -> Result<DbRecencyIterator, SlateDBError> {
+    ) -> Result<DbRecencyIteratorImpl<TT>, SlateDBError> {
         let read_trace = Self::read_trace(options.tracing_options.as_ref());
         let read = self.scan_prefix_by_recency_with_options_inner(
             prefix,
@@ -433,7 +435,7 @@ impl Reader {
         options: &ScanOptions,
         db_state: &(dyn DbStateReader + Sync),
         read_trace: ReadTrace,
-    ) -> Result<DbRecencyIterator, SlateDBError> {
+    ) -> Result<DbRecencyIteratorImpl<TT>, SlateDBError> {
         self.db_stats.scan_requests.increment(1);
         let max_seq = self.prepare_max_seq(None, options.durability_filter, options.dirty);
 
@@ -506,7 +508,7 @@ impl Reader {
             max_seq,
             read_trace: read_trace.clone(),
         };
-        Ok(DbRecencyIterator::new(
+        Ok(DbRecencyIteratorImpl::new(
             sources,
             context,
             read_trace.read_span(),

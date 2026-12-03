@@ -54,6 +54,7 @@
 //! represents a description (Spec), a durable decision (Compaction), or a running
 //! attempt (JobSpec).
 
+use crate::db_cache::NoDbCache;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -79,13 +80,15 @@ use crate::db_state::{SortedRun, SsTableId, SsTableView};
 use crate::db_status::ClosedResultWriter;
 use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef};
 use crate::error::{Error, SlateDBError};
-use crate::format::sst::{validate_block_alignment, SsTableFormat};
+use crate::format::sst::{
+    validate_block_alignment, BlockTransformer, NoBlockTransformer, SsTableFormat,
+};
 use crate::incremental_progress::IncrementalProgress;
 use crate::manifest::store::ManifestStore;
 use crate::manifest::{LsmTreeState, ManifestCore};
 use crate::merge_operator::MergeOperatorType;
 use crate::paths::PathResolver;
-use crate::tablestore::{TableStore, TableStoreKind};
+use crate::tablestore::{TableStore, TableStoreKind, Tables};
 use crate::utils::{format_bytes_si, IdGenerator};
 use object_store::path::Path;
 use object_store::ObjectStore;
@@ -310,13 +313,16 @@ pub(crate) enum CompactorMessage {
 /// The Executor does the actual work of compacting sorted runs by sort-merging them into a new
 /// sorted run. It implements the [`CompactionExecutor`] trait. Currently, the only implementation
 /// is the [`TokioCompactionExecutor`] which runs compaction on a local tokio runtime.
-pub struct Compactor<F: CompactionFilterSupplier = NoCompactionFilterSupplier> {
+pub struct Compactor<
+    F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+    B: BlockTransformer = NoBlockTransformer,
+> {
     manifest_store: Arc<ManifestStore>,
     compactions_store: Arc<CompactionsStore>,
     /// Object store, SST format and root path for the in-process worker's
     /// table store, which `start` builds once it has loaded the manifest.
     main_object_store: Arc<dyn ObjectStore>,
-    sst_format: SsTableFormat,
+    sst_format: SsTableFormat<B>,
     path: Path,
     options: Arc<CompactorOptions>,
     scheduler_supplier: Arc<dyn CompactionSchedulerSupplier>,
@@ -332,7 +338,7 @@ pub struct Compactor<F: CompactionFilterSupplier = NoCompactionFilterSupplier> {
     compaction_filter_supplier: Option<Arc<F>>,
 }
 
-impl<F: CompactionFilterSupplier> Clone for Compactor<F> {
+impl<F: CompactionFilterSupplier, B: BlockTransformer> Clone for Compactor<F, B> {
     fn clone(&self) -> Self {
         Self {
             manifest_store: self.manifest_store.clone(),
@@ -356,13 +362,13 @@ impl<F: CompactionFilterSupplier> Clone for Compactor<F> {
     }
 }
 
-impl<F: CompactionFilterSupplier> Compactor<F> {
+impl<F: CompactionFilterSupplier, B: BlockTransformer> Compactor<F, B> {
     #[cfg_attr(not(feature = "compaction_filters"), allow(clippy::too_many_arguments))]
     pub(crate) fn new(
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
         main_object_store: Arc<dyn ObjectStore>,
-        sst_format: SsTableFormat,
+        sst_format: SsTableFormat<B>,
         path: Path,
         options: CompactorOptions,
         scheduler_supplier: Arc<dyn CompactionSchedulerSupplier>,
@@ -462,7 +468,7 @@ impl<F: CompactionFilterSupplier> Compactor<F> {
                 compression_codec: worker_options.compression_codec,
                 ..self.sst_format.clone()
             };
-            let table_store = Arc::new(TableStore::new_with_fp_registry(
+            let table_store = Arc::new(TableStore::<Tables<NoDbCache, B>>::new_with_fp_registry(
                 self.main_object_store.clone(),
                 sst_format,
                 PathResolver::new_with_external_ssts(self.path.clone(), external_ssts),
@@ -1747,6 +1753,8 @@ pub mod stats {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::DbImpl;
+    use crate::tablestore::TableTypes;
     use std::collections::{HashMap, VecDeque};
     use std::future::Future;
     use std::ops::Bound::{Excluded, Included};
@@ -5174,7 +5182,7 @@ mod tests {
         options: Settings,
         db: Db,
         scheduler: Arc<MockScheduler>,
-        real_executor: Arc<TokioCompactionExecutor<NoCompactionFilterSupplier>>,
+        real_executor: Arc<TokioCompactionExecutor<NoCompactionFilterSupplier, Tables>>,
         real_executor_rx: async_channel::Receiver<WorkerMessage>,
         test_recorder: Arc<slatedb_common::metrics::DefaultMetricsRecorder>,
         handler: CompactorEventHandler,
@@ -6872,7 +6880,7 @@ mod tests {
         assert!(matches!(err, SlateDBError::InvalidCompaction));
     }
 
-    async fn put_and_flush_memtable(db: &Db, key: &[u8], value: &[u8]) {
+    async fn put_and_flush_memtable<TT: TableTypes>(db: &DbImpl<TT>, key: &[u8], value: &[u8]) {
         db.put_with_options(
             key,
             value,
@@ -6890,7 +6898,7 @@ mod tests {
         .unwrap();
     }
 
-    fn read_db_state_core(db: &Db) -> ManifestCore {
+    fn read_db_state_core<TT: TableTypes>(db: &DbImpl<TT>) -> ManifestCore {
         let db_state = db.inner.state.read();
         db_state.state().core().clone()
     }
@@ -6937,16 +6945,16 @@ mod tests {
     ///
     /// If a clock is provided, it will be advanced the clock by 60 seconds on each iteration to
     /// trigger time-based flushes and compactions.
-    async fn await_compaction(
-        db: &Db,
+    async fn await_compaction<TT: TableTypes>(
+        db: &DbImpl<TT>,
         os: Arc<dyn ObjectStore>,
         clock: Option<Arc<dyn SystemClock>>,
     ) -> Option<ManifestCore> {
         await_compaction_matching(db, os, clock, |_| true).await
     }
 
-    async fn await_compaction_matching(
-        db: &Db,
+    async fn await_compaction_matching<TT: TableTypes>(
+        db: &DbImpl<TT>,
         os: Arc<dyn ObjectStore>,
         clock: Option<Arc<dyn SystemClock>>,
         predicate: impl Fn(&ManifestCore) -> bool,
