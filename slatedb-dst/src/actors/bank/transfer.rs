@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use log::info;
 use rand::Rng;
 use slatedb::config::WriteOptions;
@@ -36,7 +35,6 @@ impl TransferActor {
     }
 }
 
-#[async_trait]
 impl Actor for TransferActor {
     async fn run(&mut self, ctx: &ActorCtx) -> Result<(), Error> {
         let write_options = WriteOptions {

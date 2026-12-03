@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use slatedb::Error;
 
 use crate::{Actor, ActorCtx};
@@ -18,7 +17,6 @@ impl<A, F> SuppressErrorActor<A, F> {
     }
 }
 
-#[async_trait]
 impl<A, F> Actor for SuppressErrorActor<A, F>
 where
     A: Actor,
@@ -41,7 +39,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use async_trait::async_trait;
     use slatedb::config::Settings;
     use slatedb::{CloseReason, Db, Error, ErrorKind};
 
@@ -59,7 +56,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl Actor for ErrorThenShutdownActor {
         async fn run(&mut self, ctx: &ActorCtx) -> Result<(), Error> {
             if self.runs.fetch_add(1, Ordering::SeqCst) == 0 {

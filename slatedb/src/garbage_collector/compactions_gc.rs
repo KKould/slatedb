@@ -30,16 +30,27 @@ use std::sync::Arc;
 use super::filter::retain_allowed_by_gc_filter;
 use super::{GcFilter, GcStats, GcTask, GC_DELETE_CONCURRENCY};
 
-#[derive(Clone)]
-pub(crate) struct CompactionsGcTask {
+pub(crate) struct CompactionsGcTask<G: GcFilter> {
     compactions_store: Arc<CompactionsStore>,
     stats: Arc<GcStats>,
     compactions_options: GarbageCollectorDirectoryOptions,
-    gc_filter: Option<Arc<dyn GcFilter>>,
+    gc_filter: Option<Arc<G>>,
     boundary_files_enabled: bool,
 }
 
-impl std::fmt::Debug for CompactionsGcTask {
+impl<G: GcFilter> Clone for CompactionsGcTask<G> {
+    fn clone(&self) -> Self {
+        Self {
+            compactions_store: self.compactions_store.clone(),
+            stats: self.stats.clone(),
+            compactions_options: self.compactions_options,
+            gc_filter: self.gc_filter.clone(),
+            boundary_files_enabled: self.boundary_files_enabled,
+        }
+    }
+}
+
+impl<G: GcFilter> std::fmt::Debug for CompactionsGcTask<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompactionsGcTask")
             .field("compactions_options", &self.compactions_options)
@@ -48,12 +59,12 @@ impl std::fmt::Debug for CompactionsGcTask {
     }
 }
 
-impl CompactionsGcTask {
+impl<G: GcFilter> CompactionsGcTask<G> {
     pub(super) fn new(
         compactions_store: Arc<CompactionsStore>,
         stats: Arc<GcStats>,
         compactions_options: GarbageCollectorDirectoryOptions,
-        gc_filter: Option<Arc<dyn GcFilter>>,
+        gc_filter: Option<Arc<G>>,
         boundary_files_enabled: bool,
     ) -> Self {
         Self {
@@ -113,7 +124,7 @@ impl CompactionsGcTask {
     }
 }
 
-impl GcTask for CompactionsGcTask {
+impl<G: GcFilter> GcTask for CompactionsGcTask<G> {
     /// Collect garbage from the compactions store. This will delete any compactions files
     /// that are older than the minimum age specified in the options, excluding the latest
     /// compactions file.
@@ -175,7 +186,7 @@ impl GcTask for CompactionsGcTask {
 mod tests {
     use super::*;
     use crate::compactions_store::{CompactionsStore, StoredCompactions};
-    use async_trait::async_trait;
+    use crate::garbage_collector::NoGcFilter;
     use chrono::TimeDelta;
     use object_store::{local::LocalFileSystem, memory::InMemory, path::Path, ObjectStoreExt};
     use slatedb_common::metrics::{
@@ -187,7 +198,6 @@ mod tests {
 
     struct DenyAllGcFilter;
 
-    #[async_trait]
     impl GcFilter for DenyAllGcFilter {
         async fn filter(&self, _candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata> {
             HashSet::new()
@@ -214,7 +224,7 @@ mod tests {
             .unwrap();
 
         let recorder = MetricsRecorderHelper::noop();
-        let task = CompactionsGcTask::new(
+        let task = CompactionsGcTask::<NoGcFilter>::new(
             compactions_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -269,7 +279,7 @@ mod tests {
             .unwrap();
 
         let recorder = MetricsRecorderHelper::noop();
-        let task = CompactionsGcTask::new(
+        let task = CompactionsGcTask::<NoGcFilter>::new(
             compactions_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -330,7 +340,7 @@ mod tests {
                 interval: None,
                 dry_run: false,
             },
-            Some(Arc::new(DenyAllGcFilter) as Arc<dyn GcFilter>),
+            Some(Arc::new(DenyAllGcFilter)),
             true,
         );
         task.collect(Utc::now() + TimeDelta::hours(1))
@@ -382,7 +392,7 @@ mod tests {
 
         let metrics = Arc::new(DefaultMetricsRecorder::new());
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
-        let task = CompactionsGcTask::new(
+        let task = CompactionsGcTask::<NoGcFilter>::new(
             compactions_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -424,7 +434,7 @@ mod tests {
 
         let metrics = Arc::new(DefaultMetricsRecorder::new());
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
-        let task = CompactionsGcTask::new(
+        let task = CompactionsGcTask::<NoGcFilter>::new(
             compactions_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -475,7 +485,7 @@ mod tests {
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
         let stats = Arc::new(GcStats::new(&recorder));
         stats.gc_compactions_versions.set(-1);
-        let mut task = CompactionsGcTask::new(
+        let mut task = CompactionsGcTask::<NoGcFilter>::new(
             compactions_store.clone(),
             stats,
             GarbageCollectorDirectoryOptions {
@@ -551,7 +561,7 @@ mod tests {
 
         let metrics = Arc::new(DefaultMetricsRecorder::new());
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
-        let task = CompactionsGcTask::new(
+        let task = CompactionsGcTask::<NoGcFilter>::new(
             compactions_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {

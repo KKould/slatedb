@@ -447,7 +447,7 @@ impl DbInner {
         }
     }
 
-    async fn replay_wal(&self, wal_iterator: Box<dyn WalIterator>) -> Result<(), SlateDBError> {
+    async fn replay_wal<I: WalIterator>(&self, wal_iterator: I) -> Result<(), SlateDBError> {
         let mut current_memtable_wal_id = self
             .state
             .read()
@@ -1918,7 +1918,6 @@ impl Db {
     }
 }
 
-#[async_trait::async_trait]
 impl DbReadOps for Db {
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
@@ -1975,7 +1974,6 @@ impl DbMetadataOps for Db {
     }
 }
 
-#[async_trait::async_trait]
 impl DbWriteOps for Db {
     type Transaction = DbTransaction;
 
@@ -2053,7 +2051,6 @@ impl Db {
     }
 }
 
-#[async_trait::async_trait]
 impl DbCacheManagerOps for Db {
     async fn warm_sst(
         &self,
@@ -2277,7 +2274,6 @@ mod tests {
     use crate::wal::slatedb::store::WalTableStore;
     use crate::wal::{SlateDbWalReaderBuilder, WalError, WalReader as _};
     use crate::{proptest_util, test_utils, CloseReason, CompactorBuilder, KeyValue};
-    use async_trait::async_trait;
     use chrono::{TimeZone, Utc};
     use fail_parallel::FailPointRegistry;
     use futures::{future, future::join_all, FutureExt, StreamExt};
@@ -4352,36 +4348,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_should_allow_iterating_behind_box_dyn() {
-        #[async_trait]
+    async fn test_should_allow_iterating_behind_trait() {
         trait IteratorSupplier {
-            async fn iterator(&self) -> Box<dyn IteratorTrait>;
+            type Iter: IteratorTrait;
+
+            fn iterator(&self) -> impl Future<Output = Self::Iter> + Send;
         }
 
         struct DbHolder {
             db: Db,
         }
 
-        #[async_trait]
         impl IteratorSupplier for DbHolder {
-            async fn iterator(&self) -> Box<dyn IteratorTrait> {
+            type Iter = DbIterator;
+
+            async fn iterator(&self) -> DbIterator {
                 let range = BytesRange::new_empty();
-                let iter = self
-                    .db
+                self.db
                     .inner
                     .scan_with_options(range, &ScanOptions::default(), None)
                     .await
-                    .unwrap();
-                Box::new(iter)
+                    .unwrap()
             }
         }
 
-        #[async_trait]
-        trait IteratorTrait {
-            async fn next(&mut self) -> Result<Option<KeyValue>, crate::Error>;
+        trait IteratorTrait: Send {
+            fn next(
+                &mut self,
+            ) -> impl Future<Output = Result<Option<KeyValue>, crate::Error>> + Send;
         }
 
-        #[async_trait]
         impl IteratorTrait for DbIterator {
             async fn next(&mut self) -> Result<Option<KeyValue>, crate::Error> {
                 DbIterator::next(self).await
@@ -4396,8 +4392,8 @@ mod tests {
             .await
             .unwrap();
         let db_holder = DbHolder { db };
-        let mut boxed = db_holder.iterator().await;
-        let next = boxed.next().await;
+        let mut iter = db_holder.iterator().await;
+        let next = IteratorTrait::next(&mut iter).await;
         assert_eq!(next.unwrap(), None);
     }
 

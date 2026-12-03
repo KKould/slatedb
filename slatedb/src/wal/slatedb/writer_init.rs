@@ -8,7 +8,6 @@ use crate::wal::slatedb::iterator::{
 use crate::wal::slatedb::writer::SlateDbWalWriter;
 use crate::wal::{WalError, WriterInitResult, WriterManifest};
 use crate::{wal, Settings};
-use async_trait::async_trait;
 use fail_parallel::{fail_point_send, FailPointTx};
 use slatedb_common::metrics::MetricsRecorderHelper;
 use std::sync::Arc;
@@ -75,12 +74,14 @@ impl SlateDbWalWriterInit {
     }
 }
 
-#[async_trait]
 impl wal::WriterInit for SlateDbWalWriterInit {
+    type Iterator = SlateDbWalIterator;
+    type Writer = SlateDbWalWriter;
+
     async fn fence_and_init(
         &self,
         writer_manifest: &mut WriterManifest,
-    ) -> Result<WriterInitResult, WalError> {
+    ) -> Result<WriterInitResult<SlateDbWalIterator, SlateDbWalWriter>, WalError> {
         let mut empty_wal_id = self.empty_wal_id;
         let mut manifest = writer_manifest.manifest();
         // verify that the empty_wal_id we computed is still valid. Its possible that between
@@ -137,8 +138,8 @@ impl wal::WriterInit for SlateDbWalWriterInit {
                 )
                 .await?;
                 let result = WriterInitResult {
-                    replay_iterator: Box::new(replay_iterator),
-                    wal_writer: Box::new(wal_writer),
+                    replay_iterator,
+                    wal_writer,
                 };
                 return Ok(result);
             } else {

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use log::info;
 use rand::Rng;
 use slatedb::compactor::stats::COMPACTOR_EPOCH;
@@ -55,7 +54,6 @@ impl CompactorActor {
 /// enabled, this can cause the compactor to fail to start without retrying. In such a
 /// case, we need to keep retrying or we might end up with no compactor at all, which
 /// can cause deadlocks in tests (due to backpressure).
-#[async_trait]
 impl Actor for CompactorActor {
     #[instrument(level = "debug", skip_all, fields(name = %ctx.name()))]
     async fn run(&mut self, ctx: &ActorCtx) -> Result<(), Error> {

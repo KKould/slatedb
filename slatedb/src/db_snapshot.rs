@@ -205,7 +205,6 @@ impl DbSnapshot {
     }
 }
 
-#[async_trait::async_trait]
 impl DbReadOps for DbSnapshot {
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,

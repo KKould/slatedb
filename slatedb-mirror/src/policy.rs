@@ -1,8 +1,10 @@
 //! The policy that decides which objects the mirror keeps.
 
+use std::future::Future;
+
+use slatedb_common::vfs::Vfs;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{GetOptions, PutMultipartOptions, PutOptions};
@@ -71,7 +73,6 @@ pub enum MultipartRoute {
 ///
 /// A route error or a read's `observe` error that already contains a
 /// `MirrorError` is returned unchanged.
-#[async_trait]
 pub trait MirrorPolicy: Send + Sync + 'static {
     /// Runs on every GET and HEAD. `options.head` is true for HEAD. Must be
     /// cheap.
@@ -89,14 +90,16 @@ pub trait MirrorPolicy: Send + Sync + 'static {
 
     /// Runs for `Observe` routes, after the remote call succeeds and before the
     /// caller gets the result. `bytes` is the whole object.
-    async fn observe(
+    fn observe<V: Vfs>(
         &self,
         path: &Path,
         bytes: &Bytes,
-        mirror: &MirrorHandle,
-    ) -> object_store::Result<()> {
-        let _ = (path, bytes, mirror);
-        Ok(())
+        mirror: &MirrorHandle<V>,
+    ) -> impl Future<Output = object_store::Result<()>> + Send {
+        async move {
+            let _ = (path, bytes, mirror);
+            Ok(())
+        }
     }
 
     /// Runs in the background for the life of the mirror. `build()` spawns
@@ -104,7 +107,9 @@ pub trait MirrorPolicy: Send + Sync + 'static {
     ///
     /// The handle keeps the mirror's local state (and its `LOCK`) alive, so a
     /// policy shouldn't store it anywhere that outlives this call.
-    async fn run(self: Arc<Self>, mirror: MirrorHandle) {
-        let _ = mirror;
+    fn run<V: Vfs>(self: Arc<Self>, mirror: MirrorHandle<V>) -> impl Future<Output = ()> + Send {
+        async move {
+            let _ = mirror;
+        }
     }
 }

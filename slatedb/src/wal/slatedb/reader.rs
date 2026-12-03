@@ -2,7 +2,6 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use log::error;
 use object_store::{path::Path, ObjectStore};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
@@ -16,7 +15,7 @@ use crate::wal::slatedb::iterator::{
     ManifestReader, SlateDbWalIterator, SlateDbWalIteratorOptions, WalIteratorEndBound,
 };
 use crate::wal::slatedb::store::WalTableStore;
-use crate::wal::{WalError, WalFileRange, WalIterator, WalReader};
+use crate::wal::{WalError, WalFileRange, WalReader};
 
 #[derive(Clone, Debug)]
 pub struct SlateDbWalReaderOptions {
@@ -68,7 +67,7 @@ pub struct SlateDbWalReaderBuilder {
     wal_store: Option<Arc<WalTableStore>>,
     object_store: Option<Arc<dyn ObjectStore>>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
-    manifest_reader: Option<Arc<dyn ManifestReader>>,
+    manifest_reader: Option<Arc<ManifestReader>>,
     system_clock: Arc<dyn SystemClock>,
     options: SlateDbWalReaderOptions,
 }
@@ -134,7 +133,7 @@ impl SlateDbWalReaderBuilder {
     }
 
     /// Sets an existing manifest reader for internal construction.
-    pub(crate) fn with_manifest_reader(mut self, manifest_reader: Arc<dyn ManifestReader>) -> Self {
+    pub(crate) fn with_manifest_reader(mut self, manifest_reader: Arc<ManifestReader>) -> Self {
         self.manifest_reader = Some(manifest_reader);
         self
     }
@@ -158,7 +157,7 @@ impl SlateDbWalReaderBuilder {
                 let Some(path) = self.path.clone() else {
                     return Err(crate::Error::invalid("must specify db path".to_string()));
                 };
-                Arc::new(ManifestStore::new(&path, object_store))
+                Arc::new(ManifestStore::new(&path, object_store).into())
             }
         };
         let wal_store = match self.wal_store {
@@ -192,7 +191,7 @@ impl SlateDbWalReaderBuilder {
 
 pub struct SlateDbWalReader {
     wal_store: Arc<WalTableStore>,
-    manifest_reader: Arc<dyn ManifestReader>,
+    manifest_reader: Arc<ManifestReader>,
     system_clock: Arc<dyn SystemClock>,
     options: SlateDbWalReaderOptions,
 }
@@ -204,7 +203,7 @@ impl SlateDbWalReader {
         system_clock: Arc<dyn SystemClock>,
         options: SlateDbWalReaderOptions,
     ) -> Self {
-        let manifest_reader: Arc<dyn ManifestReader> = Arc::new(db_status.subscribe());
+        let manifest_reader: Arc<ManifestReader> = Arc::new(db_status.subscribe().into());
         SlateDbWalReaderBuilder::new()
             .with_wal_store(wal_store)
             .with_manifest_reader(manifest_reader)
@@ -215,12 +214,13 @@ impl SlateDbWalReader {
     }
 }
 
-#[async_trait]
 impl WalReader for SlateDbWalReader {
+    type Iterator = SlateDbWalIterator;
+
     async fn iterator(
         &self,
         wal_file_id_range: WalFileRange,
-    ) -> Result<Box<dyn WalIterator>, WalError> {
+    ) -> Result<SlateDbWalIterator, WalError> {
         let from_wal_id = match wal_file_id_range.0 {
             Bound::Included(wal_id) => wal_id,
             Bound::Excluded(wal_id) => wal_id.checked_add(1).ok_or_else(|| {
@@ -261,7 +261,7 @@ impl WalReader for SlateDbWalReader {
             self.options.clone().into(),
             Arc::clone(&self.wal_store),
         )?;
-        Ok(Box::new(iterator))
+        Ok(iterator)
     }
 
     async fn last_wal_file_id(&self, replay_after_wal_id: u64) -> Result<u64, WalError> {
@@ -280,6 +280,7 @@ impl WalReader for SlateDbWalReader {
 
 #[cfg(test)]
 mod tests {
+    use crate::wal::WalIterator;
     use std::ops::Bound;
     use std::time::Duration;
 
@@ -346,8 +347,8 @@ mod tests {
     fn builder_rejects_manifest_reader_without_wal_store() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/manifest-reader-without-table-store");
-        let manifest_reader: Arc<dyn ManifestReader> =
-            Arc::new(ManifestStore::new(&path, object_store));
+        let manifest_reader: Arc<ManifestReader> =
+            Arc::new(ManifestStore::new(&path, object_store).into());
 
         assert_invalid_build(
             SlateDbWalReaderBuilder::new().with_manifest_reader(manifest_reader),
@@ -365,8 +366,8 @@ mod tests {
             path.clone(),
             TableStoreKind::Reader,
         ));
-        let manifest_reader: Arc<dyn ManifestReader> =
-            Arc::new(ManifestStore::new(&path, object_store));
+        let manifest_reader: Arc<ManifestReader> =
+            Arc::new(ManifestStore::new(&path, object_store).into());
 
         assert!(SlateDbWalReaderBuilder::new()
             .with_wal_store(wal_store)

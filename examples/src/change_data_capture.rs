@@ -1,6 +1,6 @@
 use slatedb::config::{FlushOptions, FlushType};
 use slatedb::object_store::{memory::InMemory, path::Path};
-use slatedb::wal::{SlateDbWalReaderBuilder, WalReader as _, WalRows};
+use slatedb::wal::{SlateDbWalReaderBuilder, WalIterator as _, WalReader as _, WalRows};
 use slatedb::{Db, RowEntry, ValueDeletable};
 use std::sync::Arc;
 

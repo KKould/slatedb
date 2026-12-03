@@ -1,7 +1,7 @@
-use async_trait::async_trait;
 use log::warn;
 use slatedb_common::{IdentifiedObjectMetadata, ObjectMetadata};
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 
 /// Filters garbage-collection deletion candidates.
@@ -10,14 +10,26 @@ use std::sync::Arc;
 /// determined are eligible for deletion. The returned set is the subset that may
 /// actually be deleted. Objects returned by the filter that were not in the input
 /// are ignored.
-#[async_trait]
-pub trait GcFilter: Send + Sync {
+pub trait GcFilter: Send + Sync + 'static {
     /// Returns the subset of `candidates` that may be deleted.
-    async fn filter(&self, candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata>;
+    fn filter(
+        &self,
+        candidates: HashSet<ObjectMetadata>,
+    ) -> impl Future<Output = HashSet<ObjectMetadata>> + Send;
 }
 
-pub(crate) async fn retain_allowed_by_gc_filter<Id>(
-    gc_filter: &Option<Arc<dyn GcFilter>>,
+/// A placeholder [`GcFilter`] for builders without a filter. It has no values.
+#[derive(Debug)]
+pub enum NoGcFilter {}
+
+impl GcFilter for NoGcFilter {
+    async fn filter(&self, _candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata> {
+        match *self {}
+    }
+}
+
+pub(crate) async fn retain_allowed_by_gc_filter<Id, G: GcFilter>(
+    gc_filter: &Option<Arc<G>>,
     candidates: Vec<IdentifiedObjectMetadata<Id>>,
 ) -> Vec<IdentifiedObjectMetadata<Id>> {
     let Some(gc_filter) = gc_filter else {
@@ -57,7 +69,6 @@ mod tests {
         allowed: HashSet<ObjectMetadata>,
     }
 
-    #[async_trait]
     impl GcFilter for StaticGcFilter {
         async fn filter(&self, _candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata> {
             self.allowed.clone()
@@ -83,7 +94,7 @@ mod tests {
             IdentifiedObjectMetadata::new(2, metadata_b.clone()),
         ];
 
-        let retained = retain_allowed_by_gc_filter(&None, candidates).await;
+        let retained = retain_allowed_by_gc_filter(&None::<Arc<NoGcFilter>>, candidates).await;
 
         assert_eq!(
             retained,
@@ -104,7 +115,7 @@ mod tests {
         ];
         let gc_filter = Some(Arc::new(StaticGcFilter {
             allowed: HashSet::from([metadata_b.clone()]),
-        }) as Arc<dyn GcFilter>);
+        }));
 
         let retained = retain_allowed_by_gc_filter(&gc_filter, candidates).await;
 
@@ -122,7 +133,7 @@ mod tests {
         ];
         let gc_filter = Some(Arc::new(StaticGcFilter {
             allowed: HashSet::from([metadata_a.clone(), injected]),
-        }) as Arc<dyn GcFilter>);
+        }));
 
         let retained = retain_allowed_by_gc_filter(&gc_filter, candidates).await;
 

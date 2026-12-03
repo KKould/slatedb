@@ -12,6 +12,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::inner::Inner;
 use crate::ordering::{OpKind, Ticket};
+use slatedb_common::vfs::{StdVfs, Vfs};
 
 /// Lets a [`MirrorPolicy`](crate::MirrorPolicy) download, evict, and inspect
 /// local copies.
@@ -19,11 +20,11 @@ use crate::ordering::{OpKind, Ticket};
 /// Holding a handle keeps the mirror's local state (and its `LOCK`) alive,
 /// even after the `ObjectStoreMirror` is dropped.
 #[derive(Clone)]
-pub struct MirrorHandle {
-    pub(crate) inner: Arc<Inner>,
+pub struct MirrorHandle<V: Vfs = StdVfs> {
+    pub(crate) inner: Arc<Inner<V>>,
 }
 
-impl fmt::Debug for MirrorHandle {
+impl<V: Vfs> fmt::Debug for MirrorHandle<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MirrorHandle")
             .field("root", &self.inner.root)
@@ -31,7 +32,7 @@ impl fmt::Debug for MirrorHandle {
     }
 }
 
-impl MirrorHandle {
+impl<V: Vfs> MirrorHandle<V> {
     /// Downloads any paths that aren't local. The request is ordered when this
     /// is called, not when the returned future is first polled: an eviction
     /// of one of `paths` issued before this call either is cancelled or
@@ -126,7 +127,11 @@ impl MirrorHandle {
     }
 }
 
-async fn fetch_one(inner: &Inner, path: Path, ticket: Ticket) -> object_store::Result<()> {
+async fn fetch_one<V: Vfs>(
+    inner: &Inner<V>,
+    path: Path,
+    ticket: Ticket,
+) -> object_store::Result<()> {
     // Downloads are never cancelled.
     ticket.ready().await;
     if inner.entries.lock().contains_key(&path) {

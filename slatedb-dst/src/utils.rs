@@ -12,7 +12,7 @@ use slatedb::config::{
 };
 use slatedb::{DbRand, IterationOrder, Settings, SlateDbMirrorPolicy};
 use slatedb_common::clock::SystemClock;
-use slatedb_mirror::{ObjectStoreMirror, Vfs};
+use slatedb_mirror::ObjectStoreMirror;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::EnvFilter;
 
@@ -201,7 +201,7 @@ pub fn enable_incremental_compaction(options: &mut CompactorOptions, rng: &mut i
 pub struct MirrorOptions {
     /// The local filesystem of the mirrors. It must be deterministic, for
     /// example [`crate::DeterministicVfs`].
-    pub vfs: Arc<dyn Vfs>,
+    pub vfs: Arc<DeterministicVfs>,
     /// The directory in `vfs` that holds one subdirectory for each mirror.
     pub local_dir: PathBuf,
     /// The maximum number of concurrent downloads.

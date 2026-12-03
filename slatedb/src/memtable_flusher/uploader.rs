@@ -22,7 +22,6 @@ use crate::flush::{should_retry_upload_error, SegmentedSstHandle};
 use crate::mem_table::ImmutableMemtable;
 use crate::retrying_object_store::MAX_RETRY_DELAY;
 use crate::utils::SafeSender;
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -137,7 +136,7 @@ impl Uploader {
     pub(crate) fn build_handlers(
         db: Arc<DbInner>,
         tracker_tx: SafeSender<TrackerMessage>,
-    ) -> Vec<Box<dyn MessageHandler<UploadJob>>> {
+    ) -> Vec<UploadHandler> {
         let parallelism = db.settings.l0_flush_parallelism;
         let upload_slots = Arc::new(Semaphore::new(parallelism));
         // A failed upload retries after `manifest_poll_interval`, capped so a
@@ -145,12 +144,12 @@ impl Uploader {
         let retry_backoff = db.settings.manifest_poll_interval.min(MAX_RETRY_DELAY);
         (0..parallelism)
             .map(|_| {
-                Box::new(UploadHandler::new(
+                UploadHandler::new(
                     Arc::clone(&db),
                     tracker_tx.clone(),
                     retry_backoff,
                     Arc::clone(&upload_slots),
-                )) as Box<dyn MessageHandler<UploadJob>>
+                )
             })
             .collect()
     }
@@ -244,8 +243,9 @@ impl UploadHandler {
     }
 }
 
-#[async_trait]
 impl MessageHandler<UploadJob> for UploadHandler {
+    type Notifier = crate::dispatcher::NoNotifier;
+
     async fn handle(&mut self, job: UploadJob) -> Result<(), SlateDBError> {
         let success = self.upload_with_retry(&job).await?;
         self.tracker_tx
@@ -255,7 +255,7 @@ impl MessageHandler<UploadJob> for UploadHandler {
 
     async fn cleanup(
         &mut self,
-        mut messages: BoxStream<'async_trait, UploadJob>,
+        mut messages: BoxStream<'_, UploadJob>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         // On clean shutdown, drain remaining jobs.

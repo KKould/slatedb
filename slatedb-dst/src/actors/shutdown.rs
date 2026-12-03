@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use log::info;
 use slatedb::Error;
@@ -21,7 +20,6 @@ impl ShutdownActor {
     }
 }
 
-#[async_trait]
 impl Actor for ShutdownActor {
     #[instrument(level = "debug", skip_all, fields(name = %ctx.name()))]
     async fn run(&mut self, ctx: &ActorCtx) -> Result<(), Error> {

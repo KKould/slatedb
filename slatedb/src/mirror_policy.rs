@@ -17,13 +17,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use log::warn;
 use object_store::path::{Path, DELIMITER};
 use object_store::{Extensions, GetOptions, PutMode, PutMultipartOptions, PutOptions};
 use parking_lot::Mutex;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
+use slatedb_common::vfs::Vfs;
 use slatedb_mirror::{
     MirrorError, MirrorHandle, MirrorPolicy, MultipartRoute, ReadRoute, WriteRoute,
 };
@@ -103,7 +103,6 @@ impl SlateDbMirrorPolicy {
     }
 }
 
-#[async_trait]
 impl MirrorPolicy for SlateDbMirrorPolicy {
     fn read_route(&self, path: &Path, options: &GetOptions) -> object_store::Result<ReadRoute> {
         // Mirrored SSTs come first, so that their reads do not parse the path.
@@ -189,11 +188,11 @@ impl MirrorPolicy for SlateDbMirrorPolicy {
 
     /// Processes a manifest or `.compactions` object that SlateDB read or
     /// wrote. See `observe_manifest` and `observe_compactions`.
-    async fn observe(
+    async fn observe<V: Vfs>(
         &self,
         path: &Path,
         bytes: &Bytes,
-        mirror: &MirrorHandle,
+        mirror: &MirrorHandle<V>,
     ) -> object_store::Result<()> {
         // Only manifests and `.compactions` objects use the `Observe` routes.
         if let Some((root, manifest_id)) = parse_manifest_path(path) {
@@ -209,7 +208,7 @@ impl MirrorPolicy for SlateDbMirrorPolicy {
         Err(policy_error(message))
     }
 
-    async fn run(self: Arc<Self>, mirror: MirrorHandle) {
+    async fn run<V: Vfs>(self: Arc<Self>, mirror: MirrorHandle<V>) {
         let Some(interval) = self.compactions_poll_interval else {
             return;
         };
@@ -253,12 +252,12 @@ impl SlateDbMirrorPolicy {
     /// SSTs that it no longer retains. An older manifest, for example the
     /// manifest of a checkpoint that a reader opens, does not change the
     /// state. It downloads only its SSTs that are still retained.
-    async fn observe_manifest(
+    async fn observe_manifest<V: Vfs>(
         &self,
         root: &Path,
         manifest_id: u64,
         bytes: &Bytes,
-        mirror: &MirrorHandle,
+        mirror: &MirrorHandle<V>,
     ) -> object_store::Result<()> {
         let versioned_manifest = Arc::new(VersionedManifest::from_manifest(
             manifest_id,
@@ -361,11 +360,11 @@ impl SlateDbMirrorPolicy {
     /// the earlier output SSTs until the compaction commits, and then the
     /// manifest downloads them. So this call does not wait for all of the
     /// output, which can be large.
-    async fn observe_compactions(
+    async fn observe_compactions<V: Vfs>(
         &self,
         root: &Path,
         bytes: &Bytes,
-        mirror: &MirrorHandle,
+        mirror: &MirrorHandle<V>,
     ) -> object_store::Result<()> {
         let compactions: Compactions = FlatBufferCompactionsCodec {}
             .decode(bytes)
@@ -460,9 +459,9 @@ impl SlateDbMirrorPolicy {
     /// Returns the SST paths of each checkpoint of `manifest`, by manifest ID.
     /// The paths come from the cache, or from a read of the checkpoint
     /// manifest. A checkpoint of `manifest` itself uses `manifest_paths`.
-    async fn checkpoint_paths(
+    async fn checkpoint_paths<V: Vfs>(
         &self,
-        mirror: &MirrorHandle,
+        mirror: &MirrorHandle<V>,
         root: &Path,
         manifest: &VersionedManifest,
         manifest_paths: &Arc<ManifestSstPaths>,
@@ -495,9 +494,9 @@ impl SlateDbMirrorPolicy {
 
     /// Reads a checkpoint manifest from the wrapped store, so that the read
     /// does not call `observe` again. A deleted manifest retains nothing.
-    async fn read_checkpoint_sst_paths(
+    async fn read_checkpoint_sst_paths<V: Vfs>(
         &self,
-        mirror: &MirrorHandle,
+        mirror: &MirrorHandle<V>,
         root: &Path,
         manifest_id: u64,
     ) -> object_store::Result<ManifestSstPaths> {
@@ -882,7 +881,7 @@ mod tests {
     struct Fixture {
         remote: Arc<dyn ObjectStore>,
         policy: Arc<SlateDbMirrorPolicy>,
-        mirror: Arc<ObjectStoreMirror>,
+        mirror: Arc<ObjectStoreMirror<SlateDbMirrorPolicy>>,
         _dir: tempfile::TempDir,
     }
 

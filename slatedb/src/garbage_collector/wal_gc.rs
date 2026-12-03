@@ -11,16 +11,27 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Clone)]
-pub(crate) struct WalGcTask {
+pub(crate) struct WalGcTask<W: WalGc> {
     manifest_store: Arc<ManifestStore>,
-    wal_gc: Arc<dyn WalGc>,
+    wal_gc: Arc<W>,
     resource: &'static str,
     min_age: Duration,
     dry_run: bool,
 }
 
-impl std::fmt::Debug for WalGcTask {
+impl<W: WalGc> Clone for WalGcTask<W> {
+    fn clone(&self) -> Self {
+        Self {
+            manifest_store: self.manifest_store.clone(),
+            wal_gc: self.wal_gc.clone(),
+            resource: self.resource,
+            min_age: self.min_age,
+            dry_run: self.dry_run,
+        }
+    }
+}
+
+impl<W: WalGc> std::fmt::Debug for WalGcTask<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WalGcTask")
             .field("resource", &self.resource.to_string())
@@ -28,10 +39,10 @@ impl std::fmt::Debug for WalGcTask {
     }
 }
 
-impl WalGcTask {
+impl<W: WalGc> WalGcTask<W> {
     pub(super) fn new(
         manifest_store: Arc<ManifestStore>,
-        wal_gc: Arc<dyn WalGc>,
+        wal_gc: Arc<W>,
         resource: &'static str,
         min_age: Duration,
         dry_run: bool,
@@ -71,7 +82,7 @@ impl WalGcTask {
     }
 }
 
-impl GcTask for WalGcTask {
+impl<W: WalGc> GcTask for WalGcTask<W> {
     /// Resolve the WAL ranges referenced by the current manifest and active checkpoints, then
     /// delegate collection to the configured WAL implementation.
     async fn collect(&self, _utc_now: DateTime<Utc>) -> Result<(), SlateDBError> {
@@ -99,8 +110,8 @@ mod tests {
     use crate::checkpoint::Checkpoint;
     use crate::manifest::store::StoredManifest;
     use crate::manifest::ManifestCore;
+    use crate::wal::slatedb::gc::SlateDbWalGc;
     use crate::wal::WalError;
-    use async_trait::async_trait;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::ObjectStore;
@@ -120,7 +131,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl WalGc for RecordingWalGc {
         async fn collect(
             &self,
@@ -149,7 +159,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            WalGcTask::referenced_wal_ranges(2, &active_manifests),
+            WalGcTask::<SlateDbWalGc>::referenced_wal_ranges(2, &active_manifests),
             vec![
                 WalFileRange(Bound::Excluded(2), Bound::Excluded(6)),
                 WalFileRange(Bound::Included(5), Bound::Unbounded),

@@ -15,6 +15,7 @@ use ulid::Ulid;
 
 use crate::block_cache_policy::BlockCachePolicy;
 use crate::bytes_generator::OrderedBytesGenerator;
+use crate::compaction_filter::NoCompactionFilterSupplier;
 use crate::compaction_worker::WorkerMessage;
 use crate::compactor::stats::{CompactionStats, WorkerStats};
 use crate::compactor_executor::{
@@ -344,19 +345,20 @@ impl CompactionExecuteBench {
 
         let manifest_store = Arc::new(ManifestStore::new(&self.path, os.clone()));
 
-        let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
-            handle: Handle::current(),
-            options: Arc::new(worker_options),
-            worker_tx: tx,
-            table_store: table_store.clone(),
-            rand: self.rand.clone(),
-            stats: stats.clone(),
-            worker_stats: WorkerStats::new(&recorder, "bench"),
-            clock: self.system_clock.clone(),
-            merge_operator: None,
-            #[cfg(feature = "compaction_filters")]
-            compaction_filter_supplier: None,
-        });
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+            TokioCompactionExecutorOptions {
+                handle: Handle::current(),
+                options: Arc::new(worker_options),
+                worker_tx: tx,
+                table_store: table_store.clone(),
+                rand: self.rand.clone(),
+                stats: stats.clone(),
+                worker_stats: WorkerStats::new(&recorder, "bench"),
+                clock: self.system_clock.clone(),
+                merge_operator: None,
+                compaction_filter_supplier: None,
+            },
+        );
 
         let manifest = StoredManifest::load(manifest_store, self.system_clock.clone()).await?;
 

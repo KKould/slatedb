@@ -43,11 +43,11 @@ struct CreateCloneManifestResult {
     copy_wal_params: Option<CopyWalParams>,
 }
 
-pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
+pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone, A: WalAdmin>(
     clone_sources: Vec<CloneSourceSpec<R>>,
     clone_path: P,
     object_store: Arc<dyn ObjectStore>,
-    wal_admin: Arc<dyn WalAdmin>,
+    wal_admin: A,
     fp_registry: Arc<FailPointRegistry>,
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
@@ -72,13 +72,13 @@ pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
         projection_range,
         segment_filter,
         segment_projection,
-        wal_admin.as_ref(),
+        &wal_admin,
     )
     .await?;
 
     if !clone_manifest.db_state().initialized {
         let (replay_after_wal_id, wal_id_last_seen) = match copy_wal_params {
-            Some(params) => copy_wal(wal_admin.as_ref(), params).await?,
+            Some(params) => copy_wal(&wal_admin, params).await?,
             None => (0, 0),
         };
         let next_wal_sst_id = wal_id_last_seen
@@ -95,7 +95,7 @@ pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
     Ok(())
 }
 
-async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
+async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone, A: WalAdmin>(
     clone_path: Path,
     source_specs: Vec<CloneSourceSpec<R>>,
     object_store: Arc<dyn ObjectStore>,
@@ -105,7 +105,7 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
     projection_range: Option<R>,
     segment_filter: Option<SegmentFilterFn>,
     segment_projection: Option<SegmentProjectionFn>,
-    wal_admin: &dyn WalAdmin,
+    wal_admin: &A,
 ) -> Result<CreateCloneManifestResult, SlateDBError> {
     let clone_manifest_store = Arc::new(ManifestStore::new(&clone_path, object_store.clone()));
 
@@ -461,9 +461,9 @@ fn validate_clone_source_specs<R: RangeBounds<Bytes> + Clone>(
     Ok(())
 }
 
-async fn validate_no_data_wal(
+async fn validate_no_data_wal<A: WalAdmin>(
     sources: &[CloneSource],
-    wal_admin: &dyn WalAdmin,
+    wal_admin: &A,
 ) -> Result<(), SlateDBError> {
     let mut parents_with_wal = vec![];
     for source in sources {
@@ -569,8 +569,8 @@ async fn load_initialized_manifest(
     Ok(manifest)
 }
 
-async fn copy_wal(
-    wal_admin: &dyn WalAdmin,
+async fn copy_wal<A: WalAdmin>(
+    wal_admin: &A,
     params: CopyWalParams,
 ) -> Result<(u64, u64), SlateDBError> {
     let CopyWalParams {
@@ -605,8 +605,8 @@ mod tests {
     use crate::utils::IdGenerator;
     use crate::wal::slatedb::admin::SlateDbWalAdmin;
     use crate::wal::slatedb::store::WalFileId;
+    use crate::wal::NoCustomWal;
     use crate::wal::{WalAdmin, WalError, WalFileRange, WalGc};
-    use async_trait::async_trait;
     use bytes::Bytes;
     use fail_parallel::FailPointRegistry;
     use object_store::memory::InMemory;
@@ -631,7 +631,6 @@ mod tests {
 
     struct NoopWalGc;
 
-    #[async_trait]
     impl WalGc for NoopWalGc {
         async fn collect(
             &self,
@@ -643,9 +642,10 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl WalAdmin for RemappingWalAdmin {
-        fn garbage_collector(&self, _path: &Path) -> Arc<dyn WalGc> {
+        type Gc = NoopWalGc;
+
+        fn garbage_collector(&self, _path: &Path) -> Arc<NoopWalGc> {
             Arc::new(NoopWalGc)
         }
 
@@ -2245,7 +2245,7 @@ mod tests {
         )
         .await;
 
-        crate::db::builder::CloneBuilder::new(
+        crate::db::builder::CloneBuilder::<_, NoCustomWal>::new(
             clone_path.clone(),
             CloneSourceSpec::new(parent_path.clone()),
             object_store.clone(),
@@ -2278,7 +2278,7 @@ mod tests {
         )
         .await;
 
-        crate::db::builder::CloneBuilder::new(
+        crate::db::builder::CloneBuilder::<_, NoCustomWal>::new(
             clone_path.clone(),
             CloneSourceSpec::new(parent_path.clone()),
             object_store.clone(),

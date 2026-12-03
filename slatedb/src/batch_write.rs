@@ -25,7 +25,6 @@
 //! _Note: The `write_batch` loop still holds a lock on the db_state. There can still
 //! be contention between `get`s, which holds a lock, and the write loop._
 
-use async_trait::async_trait;
 use fail_parallel::fail_point;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
@@ -107,13 +106,13 @@ impl std::fmt::Debug for BatchWriterMessage {
     }
 }
 
-pub(crate) struct WriteBatchEventHandler {
+pub(crate) struct WriteBatchEventHandler<W: WalWriter> {
     db_inner: Arc<DbInner>,
-    wal_writer: Option<Box<dyn WalWriter>>,
+    wal_writer: Option<W>,
 }
 
-impl WriteBatchEventHandler {
-    pub(crate) fn new(db_inner: Arc<DbInner>, wal_writer: Option<Box<dyn WalWriter>>) -> Self {
+impl<W: WalWriter> WriteBatchEventHandler<W> {
+    pub(crate) fn new(db_inner: Arc<DbInner>, wal_writer: Option<W>) -> Self {
         Self {
             db_inner,
             wal_writer,
@@ -121,8 +120,9 @@ impl WriteBatchEventHandler {
     }
 }
 
-#[async_trait]
-impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
+impl<W: WalWriter> MessageHandler<BatchWriterMessage> for WriteBatchEventHandler<W> {
+    type Notifier = crate::dispatcher::NoNotifier;
+
     async fn handle(&mut self, message: BatchWriterMessage) -> Result<(), SlateDBError> {
         match message {
             BatchWriterMessage::WriteBatch(WriteBatchRequest {
@@ -131,7 +131,7 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
                 done,
                 txn,
             }) => {
-                let wal_writer = self.wal_writer.as_deref_mut();
+                let wal_writer = self.wal_writer.as_mut();
                 let result = self
                     .db_inner
                     .write_batch(batch, &options, txn.as_ref(), wal_writer)
@@ -190,7 +190,7 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
 
     async fn cleanup(
         &mut self,
-        mut messages: BoxStream<'async_trait, BatchWriterMessage>,
+        mut messages: BoxStream<'_, BatchWriterMessage>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         let error = result.clone().err().unwrap_or(SlateDBError::Closed);
@@ -223,12 +223,12 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
 impl DbInner {
     #[allow(clippy::panic)]
     #[instrument(level = "trace", skip_all, fields(batch_size = batch.op_count()))]
-    async fn write_batch<'a>(
-        &'a self,
+    async fn write_batch<W: WalWriter>(
+        &self,
         batch: WriteBatch,
         options: &WriteOptions,
         txn: Option<&DbTransaction>,
-        mut wal_writer: Option<&mut (dyn WalWriter + 'static)>,
+        mut wal_writer: Option<&mut W>,
     ) -> Result<WriteBatchResult, SlateDBError> {
         let _options = options;
         #[cfg(not(dst))]
@@ -345,9 +345,9 @@ impl DbInner {
         Ok(Ok(write_handle))
     }
 
-    fn maybe_freeze_current_memtable(
+    fn maybe_freeze_current_memtable<W: WalWriter>(
         &self,
-        wal_writer: Option<&dyn WalWriter>,
+        wal_writer: Option<&W>,
     ) -> Result<(), SlateDBError> {
         // extract the information required to make a freeze decision under a read-lock first
         // so we don't call into `WalWriter` while holding a lock
@@ -386,10 +386,10 @@ impl DbInner {
         Ok(())
     }
 
-    async fn request_flush(
+    async fn request_flush<W: WalWriter>(
         &self,
         freeze_memtable: bool,
-        wal_writer: Option<&mut Box<dyn WalWriter>>,
+        wal_writer: Option<&mut W>,
     ) -> Result<FlushResultFuture, SlateDBError> {
         let flush_rx = if let Some(wal_writer) = wal_writer {
             wal_writer.request_flush().await?
@@ -404,10 +404,10 @@ impl DbInner {
         Ok(flush_rx)
     }
 
-    async fn force_flush(
+    async fn force_flush<W: WalWriter>(
         &self,
         freeze_memtable: bool,
-        wal_writer: Option<&mut Box<dyn WalWriter>>,
+        wal_writer: Option<&mut W>,
     ) -> Result<CheckpointCursor, SlateDBError> {
         let wal_file = if let Some(wal_writer) = wal_writer {
             Some(wal_writer.flush().await?.wal_id)
@@ -603,7 +603,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl WalWriter for FailingWalWriter {
         async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError> {
             if matches!(self.operation, FailingWalOperation::Append) {
@@ -659,7 +658,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let wal_writer = Box::new(FailingWalWriter::new(FailingWalOperation::Append));
+        let wal_writer = FailingWalWriter::new(FailingWalOperation::Append);
         let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer));
 
         let mut batch = WriteBatch::new();
@@ -687,7 +686,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let wal_writer = Box::new(FailingWalWriter::new(FailingWalOperation::Flush));
+        let wal_writer = FailingWalWriter::new(FailingWalOperation::Flush);
         let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer));
         let (done, done_rx) = oneshot::channel();
         let msg = BatchWriterMessage::RequestFlush {
@@ -730,7 +729,6 @@ mod tests {
             request_flush_calls: Arc<AtomicUsize>,
         }
 
-        #[async_trait]
         impl WalWriter for RecordingWalWriter {
             async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError> {
                 self.inner.append(write_batch).await
@@ -768,11 +766,11 @@ mod tests {
         .unwrap();
         let flush_calls = Arc::new(AtomicUsize::new(0));
         let request_flush_calls = Arc::new(AtomicUsize::new(0));
-        let wal_writer = Box::new(RecordingWalWriter {
+        let wal_writer = RecordingWalWriter {
             inner: FakeWalWriter::new(7),
             flush_calls: Arc::clone(&flush_calls),
             request_flush_calls: Arc::clone(&request_flush_calls),
-        });
+        };
         let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer));
 
         db.put(b"k", b"v").await.unwrap();
@@ -828,7 +826,7 @@ mod tests {
         let db = Db::open("/tmp/test_user_defined_seqnum", object_store)
             .await
             .unwrap();
-        let wal_writer = Box::new(FakeWalWriter::new(0));
+        let wal_writer = FakeWalWriter::new(0);
         let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer));
 
         // Write with a user-defined seqnum
@@ -864,7 +862,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let wal_writer = Box::new(FakeWalWriter::new(0));
+        let wal_writer = FakeWalWriter::new(0);
 
         let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer));
 

@@ -670,7 +670,6 @@ impl DbTransaction {
     }
 }
 
-#[async_trait::async_trait]
 impl DbReadOps for DbTransaction {
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
@@ -713,7 +712,6 @@ impl DbReadOps for DbTransaction {
     }
 }
 
-#[async_trait::async_trait]
 impl DbTransactionOps for DbTransaction {
     fn put_with_options<K, V>(
         &self,

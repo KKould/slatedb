@@ -11,9 +11,7 @@ use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::bytes_range::BytesRange;
-#[cfg(feature = "compaction_filters")]
-use crate::compaction_filter::CompactionFilterSupplier;
-#[cfg(feature = "compaction_filters")]
+use crate::compaction_filter::{CompactionFilter, CompactionFilterSupplier};
 use crate::compaction_filter_iterator::CompactionFilterIterator;
 use crate::compaction_worker::WorkerMessage;
 use crate::compactor_state::CompactionContext;
@@ -73,19 +71,39 @@ impl TrackedRowEntryIterator for CompactionMerge<'_> {
     }
 }
 
-row_entry_iterator_enum! {
-    enum CompactionOutput<'a> {
-        Retained(RetentionIterator<CompactionMerge<'a>>),
-        #[cfg(feature = "compaction_filters")]
-        Filtered(CompactionFilterIterator<RetentionIterator<CompactionMerge<'a>>>),
+/// The output iterator of a compaction, with or without a compaction filter `F`.
+enum CompactionOutput<'a, F: CompactionFilter> {
+    Retained(RetentionIterator<CompactionMerge<'a>>),
+    Filtered(CompactionFilterIterator<RetentionIterator<CompactionMerge<'a>>, F>),
+}
+
+impl<F: CompactionFilter> RowEntryIterator for CompactionOutput<'_, F> {
+    async fn init(&mut self) -> Result<(), SlateDBError> {
+        match self {
+            Self::Retained(iter) => iter.init().await,
+            Self::Filtered(iter) => iter.init().await,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<crate::types::RowEntry>, SlateDBError> {
+        match self {
+            Self::Retained(iter) => iter.next().await,
+            Self::Filtered(iter) => iter.next().await,
+        }
+    }
+
+    async fn seek(&mut self, next_key: &[u8]) -> Result<(), SlateDBError> {
+        match self {
+            Self::Retained(iter) => iter.seek(next_key).await,
+            Self::Filtered(iter) => iter.seek(next_key).await,
+        }
     }
 }
 
-impl TrackedRowEntryIterator for CompactionOutput<'_> {
+impl<F: CompactionFilter> TrackedRowEntryIterator for CompactionOutput<'_, F> {
     fn bytes_processed(&self) -> u64 {
         match self {
             Self::Retained(iter) => iter.bytes_processed(),
-            #[cfg(feature = "compaction_filters")]
             Self::Filtered(iter) => iter.bytes_processed(),
         }
     }
@@ -148,10 +166,6 @@ struct SubcompactionArgs {
     index: usize,
     segment: Bytes,
     range: BytesRange,
-    // Only read when the `compaction_filters` feature builds the filter's
-    // `CompactionJobContext`; otherwise the executor uses the job-level
-    // destination passed to `execute_subcompactions`.
-    #[cfg_attr(not(feature = "compaction_filters"), allow(dead_code))]
     destination: u32,
     l0_sst_views: Vec<SsTableView>,
     sorted_runs: Vec<SortedRun>,
@@ -262,7 +276,7 @@ pub(crate) trait CompactionExecutor {
 }
 
 /// Options for creating a [`TokioCompactionExecutor`].
-pub(crate) struct TokioCompactionExecutorOptions {
+pub(crate) struct TokioCompactionExecutorOptions<F: CompactionFilterSupplier> {
     pub handle: tokio::runtime::Handle,
     pub options: Arc<CompactionWorkerOptions>,
     pub worker_tx: async_channel::Sender<WorkerMessage>,
@@ -272,16 +286,15 @@ pub(crate) struct TokioCompactionExecutorOptions {
     pub worker_stats: WorkerStats,
     pub clock: Arc<dyn SystemClock>,
     pub merge_operator: Option<MergeOperatorType>,
-    #[cfg(feature = "compaction_filters")]
-    pub compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    pub compaction_filter_supplier: Option<Arc<F>>,
 }
 
-pub(crate) struct TokioCompactionExecutor {
-    inner: Arc<TokioCompactionExecutorInner>,
+pub(crate) struct TokioCompactionExecutor<F: CompactionFilterSupplier> {
+    inner: Arc<TokioCompactionExecutorInner<F>>,
 }
 
-impl TokioCompactionExecutor {
-    pub(crate) fn new(opts: TokioCompactionExecutorOptions) -> Self {
+impl<F: CompactionFilterSupplier> TokioCompactionExecutor<F> {
+    pub(crate) fn new(opts: TokioCompactionExecutorOptions<F>) -> Self {
         let stats = opts.stats;
         let merge_operator = opts.merge_operator.map(|merge_operator| {
             instrument_merge_operator(
@@ -303,14 +316,13 @@ impl TokioCompactionExecutor {
                 clock: opts.clock,
                 is_stopped: AtomicBool::new(false),
                 merge_operator,
-                #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: opts.compaction_filter_supplier,
             }),
         }
     }
 }
 
-impl CompactionExecutor for TokioCompactionExecutor {
+impl<F: CompactionFilterSupplier> CompactionExecutor for TokioCompactionExecutor<F> {
     fn start_compaction_job(&self, compaction: StartCompactionJobArgs) {
         self.inner.start_compaction_job(compaction);
     }
@@ -344,7 +356,7 @@ enum SubcompactionEvent {
     },
 }
 
-pub(crate) struct TokioCompactionExecutorInner {
+pub(crate) struct TokioCompactionExecutorInner<F: CompactionFilterSupplier> {
     options: Arc<CompactionWorkerOptions>,
     handle: tokio::runtime::Handle,
     worker_tx: async_channel::Sender<WorkerMessage>,
@@ -356,11 +368,10 @@ pub(crate) struct TokioCompactionExecutorInner {
     clock: Arc<dyn SystemClock>,
     is_stopped: AtomicBool,
     merge_operator: Option<MergeOperatorType>,
-    #[cfg(feature = "compaction_filters")]
-    compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    compaction_filter_supplier: Option<Arc<F>>,
 }
 
-impl TokioCompactionExecutorInner {
+impl<F: CompactionFilterSupplier> TokioCompactionExecutorInner<F> {
     /// Builds input iterators for all sources (L0 and SR) restricted to `range` and
     /// wraps them with optional merge, retention, and compaction filter logic.
     ///
@@ -370,7 +381,7 @@ impl TokioCompactionExecutorInner {
     async fn load_iterators<'a>(
         &self,
         job_args: &'a SubcompactionArgs,
-    ) -> Result<ResumingIterator<CompactionOutput<'a>>, SlateDBError> {
+    ) -> Result<ResumingIterator<CompactionOutput<'a, F::Filter>>, SlateDBError> {
         let retention_min_seq = job_args.retention_min_seq;
         let resume_cursor = match job_args.output_ssts.last() {
             Some(output_sst) => {
@@ -462,7 +473,6 @@ impl TokioCompactionExecutorInner {
         retention_iter.init().await?;
 
         // Apply compaction filter if configured
-        #[cfg(feature = "compaction_filters")]
         if let Some(supplier) = &self.compaction_filter_supplier {
             use crate::compaction_filter::CompactionJobContext;
             let context = CompactionJobContext {
@@ -1045,6 +1055,7 @@ mod tests {
     use super::*;
     use crate::block_cache_policy::BlockCachePolicy;
     use crate::bytes_range::BytesRange;
+    use crate::compaction_filter::NoCompactionFilterSupplier;
     use crate::format::sst::SsTableFormat;
     use crate::manifest::ManifestCore;
     use crate::proptest_util::arbitrary;
@@ -1511,22 +1522,23 @@ mod tests {
         } else {
             Some(0)
         };
-        let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
-            handle,
-            options,
-            worker_tx: tx,
-            table_store: table_store.clone(),
-            rand: Arc::new(DbRand::new(100u64)),
-            stats: {
-                let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
-                Arc::new(CompactionStats::new(&recorder))
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+            TokioCompactionExecutorOptions {
+                handle,
+                options,
+                worker_tx: tx,
+                table_store: table_store.clone(),
+                rand: Arc::new(DbRand::new(100u64)),
+                stats: {
+                    let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+                    Arc::new(CompactionStats::new(&recorder))
+                },
+                worker_stats: WorkerStats::noop(),
+                clock,
+                merge_operator,
+                compaction_filter_supplier: None,
             },
-            worker_stats: WorkerStats::noop(),
-            clock,
-            merge_operator,
-            #[cfg(feature = "compaction_filters")]
-            compaction_filter_supplier: None,
-        });
+        );
 
         // Materialize L0 SSTs from the provided entry sets. Use a huge max size so
         // each entry set stays in a single SST, keeping the inputs predictable.
@@ -1715,7 +1727,7 @@ mod tests {
                     None,
                     TableStoreKind::Compactor, BlockCachePolicy::default()));
 
-                let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
+                let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(TokioCompactionExecutorOptions {
                     handle,
                     options,
                     worker_tx: tx,
@@ -1728,7 +1740,6 @@ mod tests {
                     worker_stats: WorkerStats::noop(),
                     clock,
                     merge_operator,
-                    #[cfg(feature = "compaction_filters")]
                     compaction_filter_supplier: None,
                 });
 
@@ -1922,11 +1933,11 @@ mod tests {
     /// SSTs) and an executor wired to [`SUBCOMPACTION_SST_SIZE`], optionally
     /// with a compaction-filter supplier. Returns the executor, its table
     /// store, and the worker-message receiver.
-    async fn subcompaction_env(
+    async fn subcompaction_env<F: CompactionFilterSupplier>(
         path: &str,
-        #[cfg(feature = "compaction_filters")] filter: Option<Arc<dyn CompactionFilterSupplier>>,
+        filter: Option<Arc<F>>,
     ) -> (
-        TokioCompactionExecutor,
+        TokioCompactionExecutor<F>,
         Arc<TableStore>,
         async_channel::Receiver<WorkerMessage>,
     ) {
@@ -1961,7 +1972,6 @@ mod tests {
             worker_stats: WorkerStats::noop(),
             clock,
             merge_operator: None,
-            #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: filter,
         });
         (executor, table_store, rx)
@@ -2013,12 +2023,8 @@ mod tests {
     /// boundaries land.
     #[tokio::test(flavor = "multi_thread")]
     async fn should_match_single_merge_when_split_into_subcompactions() {
-        let (executor, table_store, _rx) = subcompaction_env(
-            "testdb-split-equivalence",
-            #[cfg(feature = "compaction_filters")]
-            None,
-        )
-        .await;
+        let (executor, table_store, _rx) =
+            subcompaction_env::<NoCompactionFilterSupplier>("testdb-split-equivalence", None).await;
         let (sst_views, sorted_runs) = split_inputs(&table_store).await;
 
         // when: the inputs run as a single merge (planner falls back to one
@@ -2056,12 +2062,8 @@ mod tests {
     /// for every output SST the run is built from.
     #[tokio::test(flavor = "multi_thread")]
     async fn should_report_a_stable_persistable_subcompaction_plan() {
-        let (executor, table_store, rx) = subcompaction_env(
-            "testdb-split-plan",
-            #[cfg(feature = "compaction_filters")]
-            None,
-        )
-        .await;
+        let (executor, table_store, rx) =
+            subcompaction_env::<NoCompactionFilterSupplier>("testdb-split-plan", None).await;
         let (sst_views, sorted_runs) = split_inputs(&table_store).await;
 
         // when: the job runs split into four ranges.
@@ -2099,12 +2101,8 @@ mod tests {
     /// a completed compaction runs no range and reports no progress.
     #[tokio::test(flavor = "multi_thread")]
     async fn should_resume_from_any_snapshot() {
-        let (executor, table_store, rx) = subcompaction_env(
-            "testdb-split-resume",
-            #[cfg(feature = "compaction_filters")]
-            None,
-        )
-        .await;
+        let (executor, table_store, rx) =
+            subcompaction_env::<NoCompactionFilterSupplier>("testdb-split-resume", None).await;
         let (sst_views, sorted_runs) = split_inputs(&table_store).await;
 
         // given: a completed split run and the snapshots reported during it.
@@ -2183,12 +2181,9 @@ mod tests {
         use crate::incremental_progress::IncrementalProgress;
         use std::collections::HashSet;
 
-        let (executor, table_store, rx) = subcompaction_env(
-            "testdb-incremental-resume",
-            #[cfg(feature = "compaction_filters")]
-            None,
-        )
-        .await;
+        let (executor, table_store, rx) =
+            subcompaction_env::<NoCompactionFilterSupplier>("testdb-incremental-resume", None)
+                .await;
         let (_, sorted_runs) = split_inputs(&table_store).await;
         let baseline = executor
             .inner
@@ -2289,7 +2284,6 @@ mod tests {
 
         struct FailUpperRangeFilter;
 
-        #[async_trait::async_trait]
         impl CompactionFilter for FailUpperRangeFilter {
             async fn filter(
                 &mut self,
@@ -2311,13 +2305,13 @@ mod tests {
 
         struct FailUpperRangeFilterSupplier;
 
-        #[async_trait::async_trait]
         impl CompactionFilterSupplier for FailUpperRangeFilterSupplier {
+            type Filter = FailUpperRangeFilter;
             async fn create_compaction_filter(
                 &self,
                 _context: &CompactionJobContext,
-            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-                Ok(Box::new(FailUpperRangeFilter))
+            ) -> Result<Self::Filter, CompactionFilterError> {
+                Ok(FailUpperRangeFilter)
             }
         }
 
@@ -2388,7 +2382,6 @@ mod tests {
             }
         }
 
-        #[async_trait::async_trait]
         impl CompactionFilter for BlockForeverFilter {
             async fn filter(
                 &mut self,
@@ -2411,16 +2404,16 @@ mod tests {
             running: Arc<AtomicI64>,
         }
 
-        #[async_trait::async_trait]
         impl CompactionFilterSupplier for BlockForeverFilterSupplier {
+            type Filter = BlockForeverFilter;
             async fn create_compaction_filter(
                 &self,
                 _context: &CompactionJobContext,
-            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-                Ok(Box::new(BlockForeverFilter {
+            ) -> Result<Self::Filter, CompactionFilterError> {
+                Ok(BlockForeverFilter {
                     running: self.running.clone(),
                     counted: false,
-                }))
+                })
             }
         }
 
@@ -2563,12 +2556,8 @@ mod tests {
     /// unlike the tests that supply an explicit plan.
     #[tokio::test(flavor = "multi_thread")]
     async fn should_plan_split_from_sst_indexes() {
-        let (executor, table_store, _rx) = subcompaction_env(
-            "testdb-plan-from-indexes",
-            #[cfg(feature = "compaction_filters")]
-            None,
-        )
-        .await;
+        let (executor, table_store, _rx) =
+            subcompaction_env::<NoCompactionFilterSupplier>("testdb-plan-from-indexes", None).await;
         let (l0_sst_views, sorted_runs) = split_inputs(&table_store).await;
 
         // given: a fresh job (no resume context) whose total input far exceeds
@@ -2628,22 +2617,23 @@ mod tests {
             BlockCachePolicy::default(),
         ));
 
-        let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
-            handle,
-            options,
-            worker_tx: tx,
-            table_store: table_store.clone(),
-            rand: Arc::new(DbRand::new(100u64)),
-            stats: {
-                let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
-                Arc::new(CompactionStats::new(&recorder))
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+            TokioCompactionExecutorOptions {
+                handle,
+                options,
+                worker_tx: tx,
+                table_store: table_store.clone(),
+                rand: Arc::new(DbRand::new(100u64)),
+                stats: {
+                    let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+                    Arc::new(CompactionStats::new(&recorder))
+                },
+                worker_stats: WorkerStats::noop(),
+                clock,
+                merge_operator: None,
+                compaction_filter_supplier: None,
             },
-            worker_stats: WorkerStats::noop(),
-            clock,
-            merge_operator: None,
-            #[cfg(feature = "compaction_filters")]
-            compaction_filter_supplier: None,
-        });
+        );
 
         let entries: Vec<RowEntry> = (0u64..64)
             .map(|i| {
@@ -2759,22 +2749,23 @@ mod tests {
             BlockCachePolicy::default(),
         ));
 
-        let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
-            handle,
-            options,
-            worker_tx: tx,
-            table_store: table_store.clone(),
-            rand: Arc::new(DbRand::new(100u64)),
-            stats: {
-                let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
-                Arc::new(CompactionStats::new(&recorder))
+        let executor = TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+            TokioCompactionExecutorOptions {
+                handle,
+                options,
+                worker_tx: tx,
+                table_store: table_store.clone(),
+                rand: Arc::new(DbRand::new(100u64)),
+                stats: {
+                    let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+                    Arc::new(CompactionStats::new(&recorder))
+                },
+                worker_stats: WorkerStats::noop(),
+                clock,
+                merge_operator: None,
+                compaction_filter_supplier: None,
             },
-            worker_stats: WorkerStats::noop(),
-            clock,
-            merge_operator: None,
-            #[cfg(feature = "compaction_filters")]
-            compaction_filter_supplier: None,
-        });
+        );
 
         // given: a single L0 SST with enough rows to span many output SSTs.
         let entries: Vec<RowEntry> = (0u64..64)
@@ -2897,18 +2888,17 @@ mod tests {
     }
 
     /// Test context for compaction executor tests.
-    struct TestContext {
-        executor: TokioCompactionExecutor,
+    struct TestContext<F: CompactionFilterSupplier = NoCompactionFilterSupplier> {
+        executor: TokioCompactionExecutor<F>,
         table_store: Arc<TableStore>,
         rx: async_channel::Receiver<WorkerMessage>,
     }
 
     /// Builder for creating test context with configurable options.
-    struct TestContextBuilder {
+    struct TestContextBuilder<F: CompactionFilterSupplier = NoCompactionFilterSupplier> {
         path: String,
         merge_operator: Option<MergeOperatorType>,
-        #[cfg(feature = "compaction_filters")]
-        compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+        compaction_filter_supplier: Option<Arc<F>>,
     }
 
     impl TestContextBuilder {
@@ -2916,26 +2906,30 @@ mod tests {
             Self {
                 path: path.to_string(),
                 merge_operator: None,
-                #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: None,
             }
         }
+    }
 
+    impl<F: CompactionFilterSupplier> TestContextBuilder<F> {
         fn with_merge_operator(mut self, merge_operator: MergeOperatorType) -> Self {
             self.merge_operator = Some(merge_operator);
             self
         }
 
         #[cfg(feature = "compaction_filters")]
-        fn with_compaction_filter_supplier(
-            mut self,
-            supplier: Arc<dyn CompactionFilterSupplier>,
-        ) -> Self {
-            self.compaction_filter_supplier = Some(supplier);
-            self
+        fn with_compaction_filter_supplier<F2: CompactionFilterSupplier>(
+            self,
+            supplier: Arc<F2>,
+        ) -> TestContextBuilder<F2> {
+            TestContextBuilder {
+                path: self.path,
+                merge_operator: self.merge_operator,
+                compaction_filter_supplier: Some(supplier),
+            }
         }
 
-        async fn build(self) -> TestContext {
+        async fn build(self) -> TestContext<F> {
             let handle = tokio::runtime::Handle::current();
             let options = Arc::new(CompactionWorkerOptions::default());
             let (tx, rx) = async_channel::unbounded();
@@ -2961,7 +2955,6 @@ mod tests {
                 worker_stats: WorkerStats::noop(),
                 clock,
                 merge_operator: self.merge_operator,
-                #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: self.compaction_filter_supplier,
             });
 
@@ -2973,7 +2966,7 @@ mod tests {
         }
     }
 
-    impl TestContext {
+    impl<F: CompactionFilterSupplier> TestContext<F> {
         /// Runs a compaction job and waits for the result.
         async fn run_compaction(
             self,
@@ -3199,7 +3192,6 @@ mod tests {
         /// - other prefixes -> Keep (unchanged)
         struct TestFilter;
 
-        #[async_trait::async_trait]
         impl CompactionFilter for TestFilter {
             async fn filter(
                 &mut self,
@@ -3231,13 +3223,13 @@ mod tests {
 
         struct TestFilterSupplier;
 
-        #[async_trait::async_trait]
         impl CompactionFilterSupplier for TestFilterSupplier {
+            type Filter = TestFilter;
             async fn create_compaction_filter(
                 &self,
                 _context: &CompactionJobContext,
-            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-                Ok(Box::new(TestFilter))
+            ) -> Result<Self::Filter, CompactionFilterError> {
+                Ok(TestFilter)
             }
         }
 
@@ -3355,17 +3347,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_compaction_job_aborts_on_filter_creation_error() {
         use crate::compaction_filter::{
-            CompactionFilter, CompactionFilterError, CompactionFilterSupplier, CompactionJobContext,
+            CompactionFilterError, CompactionFilterSupplier, CompactionJobContext,
+            NoCompactionFilterSupplier,
         };
 
         struct FailingFilterSupplier;
 
-        #[async_trait::async_trait]
         impl CompactionFilterSupplier for FailingFilterSupplier {
+            type Filter = NoCompactionFilterSupplier;
             async fn create_compaction_filter(
                 &self,
                 _context: &CompactionJobContext,
-            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
+            ) -> Result<Self::Filter, CompactionFilterError> {
                 Err(CompactionFilterError::CreationError(
                     "intentional failure".into(),
                 ))
@@ -3410,7 +3403,6 @@ mod tests {
         /// A filter that keeps all entries but fails on on_compaction_end.
         struct FailOnEndFilter;
 
-        #[async_trait::async_trait]
         impl CompactionFilter for FailOnEndFilter {
             async fn filter(
                 &mut self,
@@ -3428,13 +3420,13 @@ mod tests {
 
         struct FailOnEndFilterSupplier;
 
-        #[async_trait::async_trait]
         impl CompactionFilterSupplier for FailOnEndFilterSupplier {
+            type Filter = FailOnEndFilter;
             async fn create_compaction_filter(
                 &self,
                 _context: &CompactionJobContext,
-            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-                Ok(Box::new(FailOnEndFilter))
+            ) -> Result<Self::Filter, CompactionFilterError> {
+                Ok(FailOnEndFilter)
             }
         }
 

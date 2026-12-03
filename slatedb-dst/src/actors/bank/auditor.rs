@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use async_trait::async_trait;
 use rand::{Rng, RngExt};
 use slatedb::config::DbReaderOptions;
 use slatedb::{DbReadOps, DbReader, Error};
@@ -66,7 +65,6 @@ impl AuditorActor {
     }
 }
 
-#[async_trait]
 impl Actor for AuditorActor {
     #[instrument(level = "debug", skip_all, fields(name = %ctx.name(), view = %self.view.name(), step = self.step))]
     async fn run(&mut self, ctx: &ActorCtx) -> Result<(), Error> {

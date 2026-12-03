@@ -3,9 +3,11 @@ use crate::dispatcher::MessageHandlerExecutor;
 use crate::error::SlateDBError;
 use crate::manifest::store::{FenceableManifest, StoredManifest};
 use crate::utils::WatchableOnceCellReader;
+use crate::wal::slatedb::iterator::SlateDbWalIterator;
 use crate::wal::slatedb::store::WalTableStore;
+use crate::wal::slatedb::writer::SlateDbWalWriter;
 use crate::wal::slatedb::writer_init::{SlateDbWalWriterInit, SlateDbWalWriterInitOptions};
-use crate::wal::{WalIterator, WalWriter, WriterInit};
+use crate::wal::{EitherWal, WalIterator, WalWriter, WriterInit};
 use crate::Settings;
 use fail_parallel::{fail_point_send, FailPointTx};
 use slatedb_common::metrics::MetricsRecorderHelper;
@@ -13,7 +15,7 @@ use slatedb_common::SystemClock;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(crate) struct WriterFencer {
+pub(crate) struct WriterFencer<W: WriterInit> {
     closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
     recorder: MetricsRecorderHelper,
     wal_writer_init_options: SlateDbWalWriterInitOptions,
@@ -21,18 +23,23 @@ pub(crate) struct WriterFencer {
     manifest_update_timeout: Duration,
     system_clock: Arc<dyn SystemClock>,
     task_executor: Arc<MessageHandlerExecutor>,
-    wal_writer_init: Option<Box<dyn WriterInit>>,
+    wal_writer_init: Option<W>,
     #[cfg_attr(not(test), allow(dead_code))]
     fp_tx: FailPointTx,
 }
 
-pub(crate) struct WriterFenceResult {
+pub(crate) struct WriterFenceResult<I: WalIterator, Wr: WalWriter> {
     pub(crate) manifest: FenceableManifest,
-    pub(crate) replay_iterator: Box<dyn WalIterator>,
-    pub(crate) wal_writer: Box<dyn WalWriter>,
+    pub(crate) replay_iterator: I,
+    pub(crate) wal_writer: Wr,
 }
 
-impl WriterFencer {
+/// The replay iterator type of a [`WriterFencer`] that uses `W` as its custom WAL.
+pub(crate) type FencedWalIterator<W> = EitherWal<SlateDbWalIterator, <W as WriterInit>::Iterator>;
+/// The WAL writer type of a [`WriterFencer`] that uses `W` as its custom WAL.
+pub(crate) type FencedWalWriter<W> = EitherWal<SlateDbWalWriter, <W as WriterInit>::Writer>;
+
+impl<W: WriterInit> WriterFencer<W> {
     pub(crate) fn new(
         closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
         recorder: MetricsRecorderHelper,
@@ -40,7 +47,7 @@ impl WriterFencer {
         settings: &Settings,
         system_clock: Arc<dyn SystemClock>,
         task_executor: Arc<MessageHandlerExecutor>,
-        wal_writer_init: Option<Box<dyn WriterInit>>,
+        wal_writer_init: Option<W>,
     ) -> Self {
         Self::new_with_fp_handle(
             closed_result_reader,
@@ -61,7 +68,7 @@ impl WriterFencer {
         settings: &Settings,
         system_clock: Arc<dyn SystemClock>,
         task_executor: Arc<MessageHandlerExecutor>,
-        wal_writer_init: Option<Box<dyn WriterInit>>,
+        wal_writer_init: Option<W>,
         fp_tx: FailPointTx,
     ) -> Self {
         Self {
@@ -90,10 +97,10 @@ impl WriterFencer {
         mut self,
         stored_manifest: StoredManifest,
         epoch_claim: EpochClaim,
-    ) -> Result<WriterFenceResult, SlateDBError> {
+    ) -> Result<WriterFenceResult<FencedWalIterator<W>, FencedWalWriter<W>>, SlateDBError> {
         let wal_writer_init = match self.wal_writer_init.take() {
-            Some(wal_writer_init) => wal_writer_init,
-            None => Box::new(
+            Some(custom) => EitherWal::Custom(custom),
+            None => EitherWal::Default(
                 SlateDbWalWriterInit::load(
                     self.closed_result_reader.clone(),
                     self.recorder.clone(),
@@ -140,6 +147,7 @@ mod tests {
     use crate::fence::WriterFencer;
     use crate::format::sst::SsTableFormat;
     use crate::garbage_collector::GarbageCollector;
+    use crate::garbage_collector::NoGcFilter;
     use crate::manifest::store::{ManifestStore, StoredManifest};
     use crate::manifest::ManifestCore;
     use crate::memtable_flusher::MANIFEST_REFRESH_COUNT;
@@ -147,6 +155,7 @@ mod tests {
     use crate::tablestore::{TableStore, TableStoreKind};
     use crate::utils::WatchableOnceCell;
     use crate::wal::slatedb::store::{WalFileId, WalTableStore};
+    use crate::wal::{NoCustomWal, WalIterator};
     use crate::{CloseReason, Db, ErrorKind, Settings};
     use bytes::Bytes;
     use fail_parallel::{fail_point_channel, FailGuard, FailPointRegistry};
@@ -170,7 +179,7 @@ mod tests {
         wal_store: Arc<WalTableStore>,
         fp_registry: Arc<FailPointRegistry>,
         event_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
-        fencer: Option<WriterFencer>,
+        fencer: Option<WriterFencer<NoCustomWal>>,
         stored_manifest: Option<StoredManifest>,
         data: HashMap<Bytes, Bytes>,
     }
@@ -293,7 +302,7 @@ mod tests {
                 boundary_files_enabled: true,
                 object_store_max_retries: None,
             };
-            let gc = GarbageCollector::new(
+            let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
                 self.manifest_store.clone(),
                 compactions_store,
                 self.table_store.clone(),

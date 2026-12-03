@@ -11,7 +11,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use slatedb_mirror::{Vfs, VfsEntry, VfsLock, VfsWriter};
@@ -88,8 +87,9 @@ impl DeterministicVfs {
     }
 }
 
-#[async_trait]
 impl Vfs for DeterministicVfs {
+    type Writer = DeterministicVfsWriter;
+
     async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         yield_now().await;
         let mut state = self.state.lock();
@@ -161,7 +161,7 @@ impl Vfs for DeterministicVfs {
         Ok(Bytes::copy_from_slice(&contents))
     }
 
-    async fn create(&self, path: &Path) -> io::Result<Box<dyn VfsWriter>> {
+    async fn create(&self, path: &Path) -> io::Result<DeterministicVfsWriter> {
         yield_now().await;
         let mut state = self.state.lock();
         state.check_parent(path)?;
@@ -170,7 +170,7 @@ impl Vfs for DeterministicVfs {
         }
         let inode = Inode::default();
         state.files.insert(path.to_path_buf(), Arc::clone(&inode));
-        Ok(Box::new(DeterministicVfsWriter { inode }))
+        Ok(DeterministicVfsWriter { inode })
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -217,12 +217,12 @@ impl Drop for DeterministicVfsLock {
     }
 }
 
+/// The writer of [`DeterministicVfs`].
 #[derive(Debug)]
-struct DeterministicVfsWriter {
+pub struct DeterministicVfsWriter {
     inode: Inode,
 }
 
-#[async_trait]
 impl VfsWriter for DeterministicVfsWriter {
     async fn write(&mut self, bytes: Bytes) -> io::Result<()> {
         yield_now().await;
@@ -312,7 +312,7 @@ mod tests {
 
     /// Makes the calls that a real filesystem rejects in `root`, an empty
     /// directory, and returns the error kind of each call.
-    async fn rejected_call_errors(vfs: &dyn Vfs, root: &Path) -> Vec<Option<io::ErrorKind>> {
+    async fn rejected_call_errors<V: Vfs>(vfs: &V, root: &Path) -> Vec<Option<io::ErrorKind>> {
         let (dir, file) = (root.join("dir"), root.join("file"));
         let missing = root.join("missing").join("file");
         let under_file = file.join("file");

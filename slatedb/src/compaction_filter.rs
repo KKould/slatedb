@@ -11,7 +11,6 @@
 //! # Example
 //!
 //! ```no_run
-//! use async_trait::async_trait;
 //! use bytes::Bytes;
 //! use slatedb::{
 //!     CompactionFilter, CompactionFilterSupplier, CompactionJobContext,
@@ -24,7 +23,6 @@
 //!     tombstone_count: u64,
 //! }
 //!
-//! #[async_trait]
 //! impl CompactionFilter for PrefixTombstoneFilter {
 //!     async fn filter(&mut self, entry: &RowEntry) -> Result<CompactionFilterDecision, CompactionFilterError> {
 //!         if entry.key.starts_with(&self.prefix) {
@@ -49,16 +47,17 @@
 //!     prefix: Bytes,
 //! }
 //!
-//! #[async_trait]
 //! impl CompactionFilterSupplier for PrefixTombstoneFilterSupplier {
+//!     type Filter = PrefixTombstoneFilter;
+//!
 //!     async fn create_compaction_filter(
 //!         &self,
 //!         _context: &CompactionJobContext,
-//!     ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-//!         Ok(Box::new(PrefixTombstoneFilter {
+//!     ) -> Result<Self::Filter, CompactionFilterError> {
+//!         Ok(PrefixTombstoneFilter {
 //!             prefix: self.prefix.clone(),
 //!             tombstone_count: 0,
-//!         }))
+//!         })
 //!     }
 //! }
 //!
@@ -70,7 +69,7 @@
 //! ```
 
 use crate::types::{RowEntry, ValueDeletable};
-use async_trait::async_trait;
+use std::future::Future;
 use thiserror::Error;
 
 /// Context information about a compaction job.
@@ -169,16 +168,15 @@ pub enum CompactionFilterError {
 /// Filters may modify or drop entries that active snapshots expect to see, causing
 /// snapshot reads to return unexpected results. Users who need consistent snapshots
 /// should carefully consider their filter logic.
-#[async_trait]
-pub trait CompactionFilter: Send + Sync {
+pub trait CompactionFilter: Send + Sync + 'static {
     /// Filter a single entry.
     ///
     /// This method is async to allow I/O operations during filtering.
     /// Return `Err` to abort compaction with the error.
-    async fn filter(
+    fn filter(
         &mut self,
         entry: &RowEntry,
-    ) -> Result<CompactionFilterDecision, CompactionFilterError>;
+    ) -> impl Future<Output = Result<CompactionFilterDecision, CompactionFilterError>> + Send;
 
     /// Called after successfully processing all entries.
     ///
@@ -187,15 +185,19 @@ pub trait CompactionFilter: Send + Sync {
     ///
     /// Note: This is only called after all entries have been processed. If compaction
     /// fails due to an earlier error, this method is not invoked.
-    async fn on_compaction_end(&mut self) -> Result<(), CompactionFilterError>;
+    fn on_compaction_end(
+        &mut self,
+    ) -> impl Future<Output = Result<(), CompactionFilterError>> + Send;
 }
 
 /// Factory that creates a [`CompactionFilter`] instance per compaction job.
 ///
 /// The supplier is shared across all compactions and must be thread-safe (`Send + Sync`).
 /// It creates a new filter instance for each compaction job, providing isolated state per job.
-#[async_trait]
-pub trait CompactionFilterSupplier: Send + Sync {
+pub trait CompactionFilterSupplier: Send + Sync + 'static {
+    /// The filter type created for each compaction job.
+    type Filter: CompactionFilter;
+
     /// Creates a filter for a compaction job. Return Err to abort compaction.
     ///
     /// This method is called each time a compaction job starts or resumes. If a compaction
@@ -206,8 +208,37 @@ pub trait CompactionFilterSupplier: Send + Sync {
     ///
     /// This is async to allow I/O during initialization (loading config,
     /// connecting to external services, etc.) before the filter processes entries.
-    async fn create_compaction_filter(
+    fn create_compaction_filter(
         &self,
         context: &CompactionJobContext,
-    ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError>;
+    ) -> impl Future<Output = Result<Self::Filter, CompactionFilterError>> + Send;
+}
+
+/// A placeholder [`CompactionFilterSupplier`] for builders without a supplier. It has no
+/// values, so it never creates a filter.
+#[derive(Debug)]
+pub enum NoCompactionFilterSupplier {}
+
+impl CompactionFilter for NoCompactionFilterSupplier {
+    async fn filter(
+        &mut self,
+        _entry: &RowEntry,
+    ) -> Result<CompactionFilterDecision, CompactionFilterError> {
+        match *self {}
+    }
+
+    async fn on_compaction_end(&mut self) -> Result<(), CompactionFilterError> {
+        match *self {}
+    }
+}
+
+impl CompactionFilterSupplier for NoCompactionFilterSupplier {
+    type Filter = NoCompactionFilterSupplier;
+
+    async fn create_compaction_filter(
+        &self,
+        _context: &CompactionJobContext,
+    ) -> Result<NoCompactionFilterSupplier, CompactionFilterError> {
+        match *self {}
+    }
 }

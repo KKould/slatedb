@@ -8,7 +8,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use log::info;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -38,18 +37,26 @@ type MirrorFn = Box<
         + 'static,
 >;
 
-#[async_trait]
 pub trait Actor: Send + 'static {
-    async fn run(&mut self, ctx: &ActorCtx) -> Result<(), Error>;
+    fn run(&mut self, ctx: &ActorCtx) -> impl Future<Output = Result<(), Error>> + Send;
 
-    async fn finish(&mut self, _ctx: &ActorCtx) -> Result<(), Error> {
-        Ok(())
+    fn finish(&mut self, _ctx: &ActorCtx) -> impl Future<Output = Result<(), Error>> + Send
+    where
+        Self: Send,
+    {
+        async move { Ok(()) }
     }
 }
 
+/// The future that runs one actor until shutdown and then finishes it.
+type ActorFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'static>>;
+
 struct ActorRegistration {
     name: String,
-    actor: Box<dyn Actor>,
+    /// Builds the run loop of the actor. Each actor has its own type, so the
+    /// harness keeps the loop behind one boxed future per actor. The calls
+    /// inside the loop use static dispatch.
+    start: Box<dyn FnOnce(ActorCtx) -> ActorFuture + Send + 'static>,
 }
 
 /// Per-actor context passed to each registered harness task.
@@ -630,9 +637,21 @@ impl Harness {
             "dst harness actor names must be unique: {name}"
         );
 
+        let mut actor = actor;
         self.actors.push(ActorRegistration {
             name,
-            actor: Box::new(actor),
+            start: Box::new(move |ctx: ActorCtx| {
+                Box::pin(async move {
+                    let shutdown_token = ctx.shutdown_token();
+                    while !shutdown_token.is_cancelled() {
+                        actor.run(&ctx).await?;
+                        // Keep hot actors from monopolizing the current-thread runtime when
+                        // their awaited operations complete without parking.
+                        tokio::task::yield_now().await;
+                    }
+                    actor.finish(&ctx).await
+                })
+            }),
         });
         self
     }
@@ -754,22 +773,12 @@ impl Harness {
         let mut actor_names = HashMap::new();
         for registration in actors {
             let name = registration.name;
-            let mut actor = registration.actor;
             let ctx = ActorCtx {
                 name: name.clone(),
                 rand: Arc::clone(&rand),
                 shared: shared.clone(),
             };
-            let handle = join_set.spawn(async move {
-                let shutdown_token = ctx.shutdown_token();
-                while !shutdown_token.is_cancelled() {
-                    actor.run(&ctx).await?;
-                    // Keep hot actors from monopolizing the current-thread runtime when
-                    // their awaited operations complete without parking.
-                    tokio::task::yield_now().await;
-                }
-                actor.finish(&ctx).await
-            });
+            let handle = join_set.spawn((registration.start)(ctx));
             actor_names.insert(handle.id(), name);
         }
 

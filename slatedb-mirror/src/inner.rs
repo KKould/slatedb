@@ -25,15 +25,15 @@ use crate::error::MIRROR_STORE_NAME;
 use crate::layout::{LocalName, LocalObject, PrefixMap};
 use crate::ordering::{OpKind, PathOrdering};
 use crate::retry::Retry;
-use crate::{MirrorError, MirrorPolicy};
-use slatedb_common::vfs::{Vfs, VfsLock};
+use crate::MirrorError;
+use slatedb_common::vfs::{Vfs, VfsLock, VfsWriter};
 
 pub(crate) fn local_error(source: io::Error) -> MirrorError {
     MirrorError::Local { source }
 }
 
 /// Removes `path`, ignoring `NotFound` and logging other failures.
-pub(crate) async fn remove_quietly(vfs: &dyn Vfs, path: &StdPath) {
+pub(crate) async fn remove_quietly<V: Vfs>(vfs: &V, path: &StdPath) {
     match vfs.remove(path).await {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -45,11 +45,10 @@ pub(crate) async fn remove_quietly(vfs: &dyn Vfs, path: &StdPath) {
     }
 }
 
-pub(crate) struct Inner {
+pub(crate) struct Inner<V: Vfs> {
     pub(crate) root: PathBuf,
     pub(crate) remote: Arc<dyn ObjectStore>,
-    pub(crate) policy: Arc<dyn MirrorPolicy>,
-    pub(crate) vfs: Arc<dyn Vfs>,
+    pub(crate) vfs: Arc<V>,
     pub(crate) clock: Arc<dyn SystemClock>,
     pub(crate) retry: Retry,
     pub(crate) runtime: Handle,
@@ -65,13 +64,12 @@ pub(crate) struct Inner {
     _lock: Box<dyn VfsLock>,
 }
 
-impl Inner {
+impl<V: Vfs> Inner<V> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         root: PathBuf,
         remote: Arc<dyn ObjectStore>,
-        policy: Arc<dyn MirrorPolicy>,
-        vfs: Arc<dyn Vfs>,
+        vfs: Arc<V>,
         clock: Arc<dyn SystemClock>,
         retry: Retry,
         runtime: Handle,
@@ -83,7 +81,6 @@ impl Inner {
         Self {
             root,
             remote,
-            policy,
             vfs,
             clock,
             retry,
@@ -107,11 +104,11 @@ impl Inner {
     }
 
     /// Returns a guard for a new temporary data file for `name`.
-    pub(crate) fn temp_file(&self, name: &LocalName) -> TempFile {
+    pub(crate) fn temp_file(&self, name: &LocalName) -> TempFile<V> {
         self.temp(name.temp(self.temp_counter.fetch_add(1, Ordering::Relaxed)))
     }
 
-    fn temp(&self, file_name: String) -> TempFile {
+    fn temp(&self, file_name: String) -> TempFile<V> {
         TempFile {
             vfs: Arc::clone(&self.vfs),
             runtime: self.runtime.clone(),
@@ -157,7 +154,7 @@ impl Inner {
         &self,
         path: &Path,
         name: &LocalName,
-        temp: TempFile,
+        temp: TempFile<V>,
         object: LocalObject,
     ) -> Result<Arc<LocalObject>, MirrorError> {
         let result = self.install_files(name, &temp, &object).await;
@@ -176,7 +173,7 @@ impl Inner {
     async fn install_files(
         &self,
         name: &LocalName,
-        temp: &TempFile,
+        temp: &TempFile<V>,
         object: &LocalObject,
     ) -> Result<(), MirrorError> {
         self.prefixes.lock().check_or_insert(name)?;
@@ -322,14 +319,14 @@ impl Inner {
 /// Dropping an armed guard removes the file in the background, which covers
 /// futures that are cancelled mid-write.
 #[derive(Debug)]
-pub(crate) struct TempFile {
-    vfs: Arc<dyn Vfs>,
+pub(crate) struct TempFile<V: Vfs> {
+    vfs: Arc<V>,
     runtime: Handle,
     pub(crate) path: PathBuf,
     armed: bool,
 }
 
-impl TempFile {
+impl<V: Vfs> TempFile<V> {
     /// Removes the file now.
     pub(crate) async fn remove(mut self) {
         self.armed = false;
@@ -342,7 +339,7 @@ impl TempFile {
     }
 }
 
-impl Drop for TempFile {
+impl<V: Vfs> Drop for TempFile<V> {
     fn drop(&mut self) {
         if self.armed {
             let vfs = Arc::clone(&self.vfs);

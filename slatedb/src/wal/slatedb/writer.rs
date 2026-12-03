@@ -12,7 +12,6 @@ use crate::utils::SafeSender;
 use crate::utils::{format_bytes_si, WatchableOnceCellReader};
 use crate::wal;
 use crate::wal::{FlushResultFuture, WalError, WalEvent, WalFlushResult, WalStatus, WalWriter};
-use async_trait::async_trait;
 use futures::{stream::BoxStream, FutureExt, StreamExt};
 use log::{error, trace, warn};
 use slatedb_common::metrics::MetricsRecorderHelper;
@@ -142,7 +141,7 @@ impl SlateDbWalWriter {
         };
         task_executor.add_handler(
             WAL_BUFFER_TASK_NAME.to_string(),
-            Box::new(wal_flush_handler),
+            wal_flush_handler,
             flush_rx,
             &Handle::current(),
         )?;
@@ -202,7 +201,6 @@ impl SlateDbWalWriter {
     }
 }
 
-#[async_trait]
 impl WalWriter for SlateDbWalWriter {
     fn status(&self) -> Result<WalStatus, WalStatus> {
         self.inner.read().status(&self.table_store)
@@ -567,8 +565,9 @@ impl WalFlushHandler {
     }
 }
 
-#[async_trait]
 impl MessageHandler<WalFlushWork> for WalFlushHandler {
+    type Notifier = crate::dispatcher::NoNotifier;
+
     fn tickers(&mut self) -> Vec<MessageTickerDef<WalFlushWork>> {
         if let Some(max_flush_interval) = self.max_flush_interval {
             return vec![MessageTickerDef::new(
@@ -604,7 +603,7 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
 
     async fn cleanup(
         &mut self,
-        mut messages: BoxStream<'async_trait, WalFlushWork>,
+        mut messages: BoxStream<'_, WalFlushWork>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         let error = result

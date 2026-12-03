@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use std::future::Future;
 use uuid::Uuid;
 
 use crate::batch::WriteBatch;
@@ -20,7 +21,6 @@ use crate::DbIterator;
 /// This trait defines the interface for reading data from SlateDB,
 /// and can be implemented by `Db`, `DbReader` and `DbSnapshot`
 /// to provide a unified interface for read-only operations.
-#[async_trait::async_trait]
 pub trait DbReadOps {
     /// Get a value from the database with default read options.
     ///
@@ -39,8 +39,14 @@ pub trait DbReadOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error getting the value
-    async fn get<K: AsRef<[u8]> + Send>(&self, key: K) -> Result<Option<Bytes>, crate::Error> {
-        self.get_with_options(key, &ReadOptions::default()).await
+    fn get<K: AsRef<[u8]> + Send>(
+        &self,
+        key: K,
+    ) -> impl Future<Output = Result<Option<Bytes>, crate::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move { self.get_with_options(key, &ReadOptions::default()).await }
     }
 
     /// Get a value from the database with custom read options.
@@ -61,11 +67,11 @@ pub trait DbReadOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error getting the value
-    async fn get_with_options<K: AsRef<[u8]> + Send>(
+    fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
         options: &ReadOptions,
-    ) -> Result<Option<Bytes>, crate::Error>;
+    ) -> impl Future<Output = Result<Option<Bytes>, crate::Error>> + Send;
 
     /// Get a key-value pair from the database with default read options.
     ///
@@ -83,12 +89,17 @@ pub trait DbReadOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error reading from the database
-    async fn get_key_value<K: AsRef<[u8]> + Send>(
+    fn get_key_value<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
-    ) -> Result<Option<KeyValue>, crate::Error> {
-        self.get_key_value_with_options(key, &ReadOptions::default())
-            .await
+    ) -> impl Future<Output = Result<Option<KeyValue>, crate::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            self.get_key_value_with_options(key, &ReadOptions::default())
+                .await
+        }
     }
 
     /// Get a key-value pair from the database with custom read options.
@@ -109,11 +120,11 @@ pub trait DbReadOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error reading from the database
-    async fn get_key_value_with_options<K: AsRef<[u8]> + Send>(
+    fn get_key_value_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
         options: &ReadOptions,
-    ) -> Result<Option<KeyValue>, crate::Error>;
+    ) -> impl Future<Output = Result<Option<KeyValue>, crate::Error>> + Send;
 
     /// Scan a range of keys using the default scan options.
     ///
@@ -127,11 +138,12 @@ pub trait DbReadOps {
     ///
     /// ## Returns
     /// - `Result<DbIterator, Error>`: An iterator with the results of the scan
-    async fn scan<T>(&self, range: T) -> Result<DbIterator, crate::Error>
+    fn scan<T>(&self, range: T) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
     where
+        Self: Sync,
         T: ByteRangeBounds + Send,
     {
-        self.scan_with_options(range, &ScanOptions::default()).await
+        async move { self.scan_with_options(range, &ScanOptions::default()).await }
     }
 
     /// Scan a range of keys with the provided options.
@@ -147,11 +159,11 @@ pub trait DbReadOps {
     ///
     /// ## Returns
     /// - `Result<DbIterator, Error>`: An iterator with the results of the scan
-    async fn scan_with_options<T>(
+    fn scan_with_options<T>(
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
     where
         T: ByteRangeBounds + Send;
 
@@ -169,13 +181,20 @@ pub trait DbReadOps {
     ///
     /// ## Returns
     /// - `Result<DbIterator, Error>`: An iterator with the results of the scan
-    async fn scan_prefix<P, T>(&self, prefix: P, subrange: T) -> Result<DbIterator, crate::Error>
+    fn scan_prefix<P, T>(
+        &self,
+        prefix: P,
+        subrange: T,
+    ) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
     where
+        Self: Sync,
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
     {
-        self.scan_prefix_with_options(prefix, subrange, &ScanOptions::default())
-            .await
+        async move {
+            self.scan_prefix_with_options(prefix, subrange, &ScanOptions::default())
+                .await
+        }
     }
 
     /// Scan keys that share the provided prefix, restricted to `subrange`,
@@ -190,18 +209,21 @@ pub trait DbReadOps {
     ///
     /// ## Returns
     /// - `Result<DbIterator, Error>`: An iterator with the results of the scan
-    async fn scan_prefix_with_options<P, T>(
+    fn scan_prefix_with_options<P, T>(
         &self,
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> impl Future<Output = Result<DbIterator, crate::Error>> + Send
     where
+        Self: Sync,
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
     {
-        let range = BytesRange::from_prefix_and_subrange(prefix.as_ref(), subrange);
-        self.scan_with_options(range, options).await
+        async move {
+            let range = BytesRange::from_prefix_and_subrange(prefix.as_ref(), subrange);
+            self.scan_with_options(range, options).await
+        }
     }
 }
 
@@ -215,7 +237,6 @@ pub trait DbReadOps {
 /// not wait for the write to become durable in object storage. Call
 /// [`WriteHandle::await_durable`] on the returned handle to wait for one write,
 /// or [`Self::flush`] to flush all pending writes.
-#[async_trait::async_trait]
 pub trait DbWriteOps {
     /// The transaction type returned by [`Self::begin`]. Stub
     /// implementations supply their own [`DbTransactionOps`] type, while
@@ -234,13 +255,20 @@ pub trait DbWriteOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error writing the value.
-    async fn put<K, V>(&self, key: K, value: V) -> Result<WriteHandle, crate::Error>
+    fn put<K, V>(
+        &self,
+        key: K,
+        value: V,
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
     where
+        Self: Sync,
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send,
     {
-        self.put_with_options(key, value, &PutOptions::default(), &WriteOptions::default())
-            .await
+        async move {
+            self.put_with_options(key, value, &PutOptions::default(), &WriteOptions::default())
+                .await
+        }
     }
 
     /// Write a value into the database with custom `PutOptions` and
@@ -257,13 +285,13 @@ pub trait DbWriteOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error writing the value.
-    async fn put_with_options<K, V>(
+    fn put_with_options<K, V>(
         &self,
         key: K,
         value: V,
         put_opts: &PutOptions,
         write_opts: &WriteOptions,
-    ) -> Result<WriteHandle, crate::Error>
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
     where
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send;
@@ -278,9 +306,17 @@ pub trait DbWriteOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error deleting the key.
-    async fn delete<K: AsRef<[u8]> + Send>(&self, key: K) -> Result<WriteHandle, crate::Error> {
-        self.delete_with_options(key, &WriteOptions::default())
-            .await
+    fn delete<K: AsRef<[u8]> + Send>(
+        &self,
+        key: K,
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            self.delete_with_options(key, &WriteOptions::default())
+                .await
+        }
     }
 
     /// Delete a key from the database with custom `WriteOptions`.
@@ -294,11 +330,11 @@ pub trait DbWriteOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error deleting the key.
-    async fn delete_with_options<K: AsRef<[u8]> + Send>(
+    fn delete_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
         options: &WriteOptions,
-    ) -> Result<WriteHandle, crate::Error>;
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send;
 
     /// Merge a value into the database with default `MergeOptions` and
     /// `WriteOptions`.
@@ -318,18 +354,25 @@ pub trait DbWriteOps {
     /// ## Errors
     /// - `Error`: if there was an error merging the value, or if no merge
     ///   operator is configured.
-    async fn merge<K, V>(&self, key: K, value: V) -> Result<WriteHandle, crate::Error>
+    fn merge<K, V>(
+        &self,
+        key: K,
+        value: V,
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
     where
+        Self: Sync,
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send,
     {
-        self.merge_with_options(
-            key,
-            value,
-            &MergeOptions::default(),
-            &WriteOptions::default(),
-        )
-        .await
+        async move {
+            self.merge_with_options(
+                key,
+                value,
+                &MergeOptions::default(),
+                &WriteOptions::default(),
+            )
+            .await
+        }
     }
 
     /// Merge a value into the database with custom `MergeOptions` and
@@ -347,13 +390,13 @@ pub trait DbWriteOps {
     /// ## Errors
     /// - `Error`: if there was an error merging the value, or if no merge
     ///   operator is configured.
-    async fn merge_with_options<K, V>(
+    fn merge_with_options<K, V>(
         &self,
         key: K,
         value: V,
         merge_opts: &MergeOptions,
         write_opts: &WriteOptions,
-    ) -> Result<WriteHandle, crate::Error>
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
     where
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send;
@@ -368,9 +411,17 @@ pub trait DbWriteOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error writing the batch.
-    async fn write(&self, batch: WriteBatch) -> Result<WriteHandle, crate::Error> {
-        self.write_with_options(batch, &WriteOptions::default())
-            .await
+    fn write(
+        &self,
+        batch: WriteBatch,
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            self.write_with_options(batch, &WriteOptions::default())
+                .await
+        }
     }
 
     /// Write a batch of put/delete operations atomically to the database with
@@ -385,18 +436,18 @@ pub trait DbWriteOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error writing the batch.
-    async fn write_with_options(
+    fn write_with_options(
         &self,
         batch: WriteBatch,
         options: &WriteOptions,
-    ) -> Result<WriteHandle, crate::Error>;
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send;
 
     /// Flush in-memory writes to object storage. This function blocks until
     /// the in-memory data has been durably written.
     ///
     /// ## Errors
     /// - `Error`: if there was an error flushing the database.
-    async fn flush(&self) -> Result<(), crate::Error>;
+    fn flush(&self) -> impl Future<Output = Result<(), crate::Error>> + Send;
 
     /// Flush in-memory writes to disk with custom options.
     ///
@@ -408,7 +459,10 @@ pub trait DbWriteOps {
     ///
     /// ## Errors
     /// - `Error`: if there was an error flushing the database.
-    async fn flush_with_options(&self, options: FlushOptions) -> Result<(), crate::Error>;
+    fn flush_with_options(
+        &self,
+        options: FlushOptions,
+    ) -> impl Future<Output = Result<(), crate::Error>> + Send;
 
     /// Begin a new transaction with the specified isolation level.
     ///
@@ -427,7 +481,6 @@ pub trait DbWriteOps {
 /// [`DbReadOps`] so consumers can write generic code or test doubles over
 /// the full transaction surface without depending on the concrete
 /// `DbTransaction` type.
-#[async_trait::async_trait]
 pub trait DbTransactionOps: DbReadOps {
     /// Put a key-value pair into the transaction with default `PutOptions`.
     /// The write is buffered in the transaction's write batch until commit.
@@ -522,11 +575,12 @@ pub trait DbTransactionOps: DbReadOps {
     /// ## Errors
     /// - `Error`: if the commit operation fails (I/O errors or conflict
     ///   detection).
-    async fn commit(self) -> Result<Option<WriteHandle>, crate::Error>
+    fn commit(self) -> impl Future<Output = Result<Option<WriteHandle>, crate::Error>> + Send
     where
+        Self: Send,
         Self: Sized + Send,
     {
-        self.commit_with_options(&WriteOptions::default()).await
+        async move { self.commit_with_options(&WriteOptions::default()).await }
     }
 
     /// Commit the transaction with custom `WriteOptions`.
@@ -535,10 +589,10 @@ pub trait DbTransactionOps: DbReadOps {
     /// durability. Call [`WriteHandle::await_durable`] on the returned handle
     /// when the result is `Some`.
     ///
-    async fn commit_with_options(
+    fn commit_with_options(
         self,
         options: &WriteOptions,
-    ) -> Result<Option<WriteHandle>, crate::Error>
+    ) -> impl Future<Output = Result<Option<WriteHandle>, crate::Error>> + Send
     where
         Self: Sized + Send;
 
@@ -628,7 +682,6 @@ pub trait DbMetadataOps {
 }
 
 /// Trait for block-cache warming and eviction operations.
-#[async_trait::async_trait]
 pub trait DbCacheManagerOps {
     /// Warms selected cache content for one SST.
     ///
@@ -642,11 +695,11 @@ pub trait DbCacheManagerOps {
     /// Returns `Err` on the first failing target. If no block cache is
     /// configured, or if the SST is not reachable from the current manifest,
     /// the call is a no-op that returns `Ok(())`.
-    async fn warm_sst(
+    fn warm_sst(
         &self,
         sst_id: SsTableId,
         targets: &[CacheTarget],
-    ) -> Result<(), crate::Error>;
+    ) -> impl Future<Output = Result<(), crate::Error>> + Send;
 
     /// Best-effort removal of the cache entries of an SST named by `targets`.
     ///
@@ -656,11 +709,11 @@ pub trait DbCacheManagerOps {
     ///
     /// The handle names the entries, so the SST need not be in the current
     /// manifest. Callers own the decision of what is safe to evict.
-    async fn evict_cached_sst(
+    fn evict_cached_sst(
         &self,
         sst: &SsTableHandle,
         targets: &[CacheTarget],
-    ) -> Result<(), crate::Error>;
+    ) -> impl Future<Output = Result<(), crate::Error>> + Send;
 
     /// Send this instance's cached data to disk.
     ///
@@ -675,7 +728,7 @@ pub trait DbCacheManagerOps {
     ///
     /// Does nothing if no block cache is set, or if the cache has no disk
     /// storage.
-    async fn flush_cache_to_disk(&self) -> Result<(), crate::Error>;
+    fn flush_cache_to_disk(&self) -> impl Future<Output = Result<(), crate::Error>> + Send;
 }
 
 #[cfg(test)]
@@ -684,5 +737,4 @@ mod tests {
 
     // Compile-time check: the trait is object-safe.
     fn _assert_object_safe(_: &dyn DbMetadataOps) {}
-    fn _assert_cache_manager_ops_object_safe(_: &dyn DbCacheManagerOps) {}
 }

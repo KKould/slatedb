@@ -114,13 +114,12 @@ use object_store::ObjectStore;
 use rand::Rng;
 use tokio::runtime::Handle;
 
-use crate::admin::{Admin, AdminWal};
+use crate::admin::Admin;
 use crate::batch_write::WriteBatchEventHandler;
 use crate::batch_write::WRITE_BATCH_TASK_NAME;
 use crate::block_cache_policy::BlockCachePolicy;
 use crate::clone::{SegmentFilterFn, SegmentProjectionFn};
-#[cfg(feature = "compaction_filters")]
-use crate::compaction_filter::CompactionFilterSupplier;
+use crate::compaction_filter::{CompactionFilterSupplier, NoCompactionFilterSupplier};
 use crate::compaction_worker::{
     CompactionWorker, CompactionWorkerHandler, WorkerMessage, COMPACTION_WORKER_TASK_NAME,
 };
@@ -147,7 +146,7 @@ use crate::fence::{WriterFenceResult, WriterFencer};
 use crate::filter_policy::{BloomFilterPolicy, FilterPolicy};
 use crate::format::sst::{validate_block_alignment, BlockTransformer, SsTableFormat};
 use crate::garbage_collector::GC_TASK_NAME;
-use crate::garbage_collector::{GarbageCollector, GcFilter};
+use crate::garbage_collector::{GarbageCollector, GcFilter, NoGcFilter};
 use crate::instrumented_object_store::{InstrumentedObjectStore, ObjectStoreComponent};
 use crate::manifest::store::{ManifestStore, StoredManifest};
 use crate::manifest::ManifestCore;
@@ -163,7 +162,7 @@ use crate::wal;
 use crate::wal::slatedb::admin::SlateDbWalAdmin;
 use crate::wal::slatedb::store::WalTableStore;
 use crate::wal::wal_disabled::DisabledWalObserver;
-use crate::wal::{WalAdmin, WalGc, WalObserver};
+use crate::wal::{EitherWal, WalAdmin, WalGc, WalObserver, WalWriter};
 use slatedb_common::clock::DefaultSystemClock;
 use slatedb_common::clock::SystemClock;
 use slatedb_common::metrics::MetricsRecorder;
@@ -176,7 +175,13 @@ use uuid::Uuid;
 ///
 /// This builder provides a fluent API for configuring and opening a SlateDB database.
 /// It separates the concerns of configuration options (settings) and components.
-pub struct DbBuilder<P: Into<Path>> {
+pub struct DbBuilder<
+    P: Into<Path>,
+    W: wal::WriterInit = wal::NoCustomWal,
+    G: GcFilter = NoGcFilter,
+    WG: WalGc = wal::NoCustomWal,
+    F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+> {
     path: P,
     settings: Settings,
     main_object_store: Arc<dyn ObjectStore>,
@@ -186,8 +191,8 @@ pub struct DbBuilder<P: Into<Path>> {
     system_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
     write_runtime: Option<Handle>,
-    compactor_builder: Option<CompactorBuilder<Path>>,
-    gc_builder: Option<GarbageCollectorBuilder<Path>>,
+    compactor_builder: Option<CompactorBuilder<Path, F>>,
+    gc_builder: Option<GarbageCollectorBuilder<Path, G, WG>>,
     fp_registry: Arc<FailPointRegistry>,
     seed: Option<u64>,
     sst_block_size: Option<SstBlockSize>,
@@ -197,7 +202,7 @@ pub struct DbBuilder<P: Into<Path>> {
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     metrics_recorder: Arc<dyn MetricsRecorder>,
     segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
-    wal_writer_init: Option<Box<dyn wal::WriterInit>>,
+    wal_writer_init: Option<W>,
     epoch_claim: EpochClaim,
 }
 
@@ -234,7 +239,11 @@ impl<P: Into<Path>> DbBuilder<P> {
             epoch_claim: EpochClaim::default(),
         }
     }
+}
 
+impl<P: Into<Path>, W: wal::WriterInit, G: GcFilter, WG: WalGc, F: CompactionFilterSupplier>
+    DbBuilder<P, W, G, WG, F>
+{
     /// Sets how the writer claims its epoch when it opens the database.
     ///
     /// The default is [`EpochClaim::Increment`]. If the claim fails, opening fails with
@@ -285,9 +294,34 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// Sets the WAL writer initializer used to fence the WAL and create the writer.
     /// Use this to plug in a custom WAL implementation. SlateDB's object-store-backed
     /// WAL is used by default.
-    pub fn with_wal_writer(mut self, wal_writer_init: Box<dyn wal::WriterInit>) -> Self {
-        self.wal_writer_init = Some(wal_writer_init);
-        self
+    pub fn with_wal_writer<W2: wal::WriterInit>(
+        self,
+        wal_writer_init: W2,
+    ) -> DbBuilder<P, W2, G, WG, F> {
+        DbBuilder {
+            path: self.path,
+            settings: self.settings,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            db_cache: self.db_cache,
+            block_cache_policy: self.block_cache_policy,
+            system_clock: self.system_clock,
+            gc_runtime: self.gc_runtime,
+            write_runtime: self.write_runtime,
+            compactor_builder: self.compactor_builder,
+            gc_builder: self.gc_builder,
+            fp_registry: self.fp_registry,
+            seed: self.seed,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            metrics_recorder: self.metrics_recorder,
+            segment_extractor: self.segment_extractor,
+            wal_writer_init: Some(wal_writer_init),
+            epoch_claim: self.epoch_claim,
+        }
     }
 
     /// Sets the cache to use for the database for caching sst blocks
@@ -358,9 +392,34 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// [`Settings::compactor_options`] configuration passed in through
     /// [`DbBuilder::with_settings`] since the [`CompactorBuilder`] provides its own
     /// configuration.
-    pub fn with_compactor_builder(mut self, compactor_builder: CompactorBuilder<P>) -> Self {
-        self.compactor_builder = Some(compactor_builder.into_path_builder());
-        self
+    pub fn with_compactor_builder<F2: CompactionFilterSupplier>(
+        self,
+        compactor_builder: CompactorBuilder<P, F2>,
+    ) -> DbBuilder<P, W, G, WG, F2> {
+        DbBuilder {
+            path: self.path,
+            settings: self.settings,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            db_cache: self.db_cache,
+            block_cache_policy: self.block_cache_policy,
+            system_clock: self.system_clock,
+            gc_runtime: self.gc_runtime,
+            write_runtime: self.write_runtime,
+            compactor_builder: Some(compactor_builder.into_path_builder()),
+            gc_builder: self.gc_builder,
+            fp_registry: self.fp_registry,
+            seed: self.seed,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            metrics_recorder: self.metrics_recorder,
+            segment_extractor: self.segment_extractor,
+            wal_writer_init: self.wal_writer_init,
+            epoch_claim: self.epoch_claim,
+        }
     }
 
     /// Sets a custom GarbageCollectorBuilder for garbage collection.
@@ -369,9 +428,34 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// [`Settings::garbage_collector_options`] configuration passed in through
     /// [`DbBuilder::with_settings`] since the [`GarbageCollectorBuilder`] provides
     /// its own configuration.
-    pub fn with_gc_builder(mut self, gc_builder: GarbageCollectorBuilder<P>) -> Self {
-        self.gc_builder = Some(gc_builder.into_path_builder());
-        self
+    pub fn with_gc_builder<G2: GcFilter, WG2: WalGc>(
+        self,
+        gc_builder: GarbageCollectorBuilder<P, G2, WG2>,
+    ) -> DbBuilder<P, W, G2, WG2, F> {
+        DbBuilder {
+            path: self.path,
+            settings: self.settings,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            db_cache: self.db_cache,
+            block_cache_policy: self.block_cache_policy,
+            system_clock: self.system_clock,
+            gc_runtime: self.gc_runtime,
+            write_runtime: self.write_runtime,
+            compactor_builder: self.compactor_builder,
+            gc_builder: Some(gc_builder.into_path_builder()),
+            fp_registry: self.fp_registry,
+            seed: self.seed,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            metrics_recorder: self.metrics_recorder,
+            segment_extractor: self.segment_extractor,
+            wal_writer_init: self.wal_writer_init,
+            epoch_claim: self.epoch_claim,
+        }
     }
 
     /// Sets the metrics recorder to use for the database.
@@ -733,7 +817,7 @@ impl<P: Into<Path>> DbBuilder<P> {
         let tokio_handle = Handle::current();
         task_executor.add_handler(
             WRITE_BATCH_TASK_NAME.to_string(),
-            Box::new(WriteBatchEventHandler::new(inner.clone(), wal_writer)),
+            WriteBatchEventHandler::new(inner.clone(), wal_writer),
             write_rx,
             self.write_runtime.as_ref().unwrap_or(&tokio_handle),
         )?;
@@ -743,7 +827,7 @@ impl<P: Into<Path>> DbBuilder<P> {
         // store the caller passed to their own `CompactorBuilder`.
         let compactor_builder = self.compactor_builder.or_else(|| {
             self.settings.compactor_options.as_ref().map(|opts| {
-                CompactorBuilder::new(path.clone(), self.main_object_store.clone())
+                CompactorBuilder::new_generic(path.clone(), self.main_object_store.clone())
                     .with_options(opts.clone())
             })
         });
@@ -786,14 +870,14 @@ impl<P: Into<Path>> DbBuilder<P> {
                 .await?;
             task_executor.add_handler(
                 COMPACTOR_TASK_NAME.to_string(),
-                Box::new(compactor_handlers.handler),
+                compactor_handlers.handler,
                 compactor_handlers.rx,
                 &tokio_handle,
             )?;
             if let Some((worker_handler, worker_rx)) = compactor_handlers.worker {
                 task_executor.add_handler(
                     COMPACTION_WORKER_TASK_NAME.to_string(),
-                    Box::new(worker_handler),
+                    worker_handler,
                     worker_rx,
                     &tokio_handle,
                 )?;
@@ -806,8 +890,11 @@ impl<P: Into<Path>> DbBuilder<P> {
                 .garbage_collector_options
                 .filter(|opts| !opts.is_empty())
                 .map(|opts| {
-                    GarbageCollectorBuilder::new(path.clone(), self.main_object_store.clone())
-                        .with_options(opts)
+                    GarbageCollectorBuilder::new_generic(
+                        path.clone(),
+                        self.main_object_store.clone(),
+                    )
+                    .with_options(opts)
                 })
         });
 
@@ -853,7 +940,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             // Garbage collector only uses tickers, so pass in a dummy rx channel
             let (_, rx) = async_channel::unbounded();
             let gc_handle = self.gc_runtime.as_ref().unwrap_or(&tokio_handle);
-            task_executor.add_handler(GC_TASK_NAME.to_string(), Box::new(gc), rx, gc_handle)?;
+            task_executor.add_handler(GC_TASK_NAME.to_string(), gc, rx, gc_handle)?;
         }
 
         // Start the memtable flusher before WAL replay so that
@@ -883,17 +970,20 @@ impl<P: Into<Path>> DbBuilder<P> {
 /// Builder for creating new Admin instances.
 ///
 /// This provides a fluent API for configuring an Admin object.
-pub struct AdminBuilder<P: Into<Path>> {
+pub struct AdminBuilder<
+    P: Into<Path>,
+    A: WalAdmin = wal::NoCustomWal,
+    F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+> {
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
-    wal_admin: Option<Arc<dyn WalAdmin>>,
+    wal_admin: Option<Arc<A>>,
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
     metrics_recorder: Arc<dyn MetricsRecorder>,
     object_store_max_retries: Option<u32>,
-    #[cfg(feature = "compaction_filters")]
-    compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    compaction_filter_supplier: Option<Arc<F>>,
     merge_operator: Option<MergeOperatorType>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
 }
@@ -910,13 +1000,14 @@ impl<P: Into<Path>> AdminBuilder<P> {
             rand: Arc::new(DbRand::default()),
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
             object_store_max_retries: None,
-            #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
             merge_operator: None,
             block_transformer: None,
         }
     }
+}
 
+impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier> AdminBuilder<P, A, F> {
     /// Sets the metrics recorder for admin requests and delegated maintenance tasks.
     ///
     /// Direct requests use the `admin` component label. GC and compactor requests
@@ -944,9 +1035,20 @@ impl<P: Into<Path>> AdminBuilder<P> {
 
     /// Sets the WAL admin API implementation to use for admin operations like db deletion
     /// and cloning. Users should set this if using a custom WAL implementation.
-    pub fn with_wal_admin(mut self, wal_admin: Arc<dyn WalAdmin>) -> Self {
-        self.wal_admin = Some(wal_admin);
-        self
+    pub fn with_wal_admin<A2: WalAdmin>(self, wal_admin: Arc<A2>) -> AdminBuilder<P, A2, F> {
+        AdminBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            wal_admin: Some(wal_admin),
+            system_clock: self.system_clock,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            object_store_max_retries: self.object_store_max_retries,
+            compaction_filter_supplier: self.compaction_filter_supplier,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+        }
     }
 
     /// Sets the random number generator to use for randomness.
@@ -968,12 +1070,23 @@ impl<P: Into<Path>> AdminBuilder<P> {
     /// When running a standalone compactor via [`Admin::run_compactor`], ensure it is
     /// configured with the same filter supplier as the `DbBuilder`.
     #[cfg(feature = "compaction_filters")]
-    pub fn with_compaction_filter_supplier(
-        mut self,
-        supplier: Arc<dyn CompactionFilterSupplier>,
-    ) -> Self {
-        self.compaction_filter_supplier = Some(supplier);
-        self
+    pub fn with_compaction_filter_supplier<F2: CompactionFilterSupplier>(
+        self,
+        supplier: Arc<F2>,
+    ) -> AdminBuilder<P, A, F2> {
+        AdminBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            wal_admin: self.wal_admin,
+            system_clock: self.system_clock,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            object_store_max_retries: self.object_store_max_retries,
+            compaction_filter_supplier: Some(supplier),
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+        }
     }
 
     /// Sets the merge operator to use when running a compactor.
@@ -990,7 +1103,7 @@ impl<P: Into<Path>> AdminBuilder<P> {
     }
 
     /// Builds and returns an Admin instance.
-    pub fn build(self) -> Admin {
+    pub fn build(self) -> Admin<A, F> {
         // Keep raw stores for delegated tasks, which add their own wrappers.
         let recorder =
             MetricsRecorderHelper::new(self.metrics_recorder.clone(), Default::default());
@@ -1004,7 +1117,7 @@ impl<P: Into<Path>> AdminBuilder<P> {
             self.object_store_max_retries,
         );
         let wal = if let Some(admin) = self.wal_admin {
-            AdminWal::Custom(admin)
+            EitherWal::Custom(admin)
         } else {
             let store = instrumented_retrying_object_store(
                 self.wal_object_store
@@ -1017,7 +1130,7 @@ impl<P: Into<Path>> AdminBuilder<P> {
                 self.system_clock.clone(),
                 self.object_store_max_retries,
             );
-            AdminWal::BuiltIn(Arc::new(SlateDbWalAdmin::new(
+            EitherWal::Default(Arc::new(SlateDbWalAdmin::new(
                 store,
                 Arc::new(FailPointRegistry::new()),
             )))
@@ -1031,7 +1144,6 @@ impl<P: Into<Path>> AdminBuilder<P> {
             system_clock: self.system_clock,
             rand: self.rand,
             metrics_recorder: self.metrics_recorder,
-            #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
             merge_operator: self.merge_operator,
             block_transformer: self.block_transformer,
@@ -1042,13 +1154,17 @@ impl<P: Into<Path>> AdminBuilder<P> {
 /// Builder for creating new GarbageCollector instances.
 ///
 /// This provides a fluent API for configuring a GarbageCollector object.
-pub struct GarbageCollectorBuilder<P: Into<Path>> {
+pub struct GarbageCollectorBuilder<
+    P: Into<Path>,
+    G: GcFilter = NoGcFilter,
+    WG: WalGc = wal::NoCustomWal,
+> {
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
-    wal_gc: Option<Arc<dyn WalGc>>,
+    wal_gc: Option<Arc<WG>>,
     options: GarbageCollectorOptions,
-    gc_filter: Option<Arc<dyn GcFilter>>,
+    gc_filter: Option<Arc<G>>,
     metrics_recorder: Arc<dyn MetricsRecorder>,
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
@@ -1056,6 +1172,13 @@ pub struct GarbageCollectorBuilder<P: Into<Path>> {
 
 impl<P: Into<Path>> GarbageCollectorBuilder<P> {
     pub fn new(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
+        Self::new_generic(path, main_object_store)
+    }
+}
+
+impl<P: Into<Path>, G: GcFilter, WG: WalGc> GarbageCollectorBuilder<P, G, WG> {
+    /// Creates a builder with no GC filter and no custom WAL GC, but with the types `G` and `WG`.
+    pub(crate) fn new_generic(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
             path,
             main_object_store,
@@ -1069,8 +1192,13 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
         }
     }
 
+    /// Sets the custom WAL GC without changing the builder type.
+    pub(crate) fn set_wal_gc(&mut self, wal_gc: Arc<WG>) {
+        self.wal_gc = Some(wal_gc);
+    }
+
     /// Converts this builder into one with a concrete `Path` type.
-    pub fn into_path_builder(self) -> GarbageCollectorBuilder<Path> {
+    pub fn into_path_builder(self) -> GarbageCollectorBuilder<Path, G, WG> {
         GarbageCollectorBuilder {
             path: self.path.into(),
             main_object_store: self.main_object_store,
@@ -1094,9 +1222,21 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
     ///
     /// The filter receives objects that SlateDB has already determined are
     /// eligible for GC and returns the subset that may be physically deleted.
-    pub fn with_gc_filter(mut self, gc_filter: Arc<dyn GcFilter>) -> Self {
-        self.gc_filter = Some(gc_filter);
-        self
+    pub fn with_gc_filter<G2: GcFilter>(
+        self,
+        gc_filter: Arc<G2>,
+    ) -> GarbageCollectorBuilder<P, G2, WG> {
+        GarbageCollectorBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            wal_gc: self.wal_gc,
+            options: self.options,
+            gc_filter: Some(gc_filter),
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            rand: self.rand,
+        }
     }
 
     /// Sets a user-provided metrics recorder for the garbage collector.
@@ -1123,9 +1263,18 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
         self
     }
 
-    pub fn with_wal_gc(mut self, wal_gc: Arc<dyn WalGc>) -> Self {
-        self.wal_gc = Some(wal_gc);
-        self
+    pub fn with_wal_gc<WG2: WalGc>(self, wal_gc: Arc<WG2>) -> GarbageCollectorBuilder<P, G, WG2> {
+        GarbageCollectorBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            wal_gc: Some(wal_gc),
+            options: self.options,
+            gc_filter: self.gc_filter,
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            rand: self.rand,
+        }
     }
 
     /// Builds a GarbageCollector using pre-existing stores (used by DbBuilder).
@@ -1136,7 +1285,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
         object_store: Arc<dyn ObjectStore>,
-    ) -> GarbageCollector {
+    ) -> GarbageCollector<G, WG> {
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
             self.options.metric_level.unwrap_or_default(),
@@ -1156,7 +1305,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
     }
 
     /// Builds and returns a GarbageCollector instance.
-    pub fn build(self) -> GarbageCollector {
+    pub fn build(self) -> GarbageCollector<G, WG> {
         let path: Path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -1238,7 +1387,8 @@ pub(crate) struct CompactorHandlers {
 /// Builder for creating new Compactor instances.
 ///
 /// This provides a fluent API for configuring a Compactor object.
-pub struct CompactorBuilder<P: Into<Path>> {
+pub struct CompactorBuilder<P: Into<Path>, F: CompactionFilterSupplier = NoCompactionFilterSupplier>
+{
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
     compaction_runtime: Handle,
@@ -1255,13 +1405,19 @@ pub struct CompactorBuilder<P: Into<Path>> {
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     sst_block_size: Option<SstBlockSize>,
     sst_block_alignment: bool,
-    #[cfg(feature = "compaction_filters")]
-    compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    compaction_filter_supplier: Option<Arc<F>>,
 }
 
 #[allow(unused)]
 impl<P: Into<Path>> CompactorBuilder<P> {
     pub fn new(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
+        Self::new_generic(path, main_object_store)
+    }
+}
+
+impl<P: Into<Path>, F: CompactionFilterSupplier> CompactorBuilder<P, F> {
+    /// Creates a builder with the parameter types of this builder.
+    pub(crate) fn new_generic(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
             path,
             main_object_store,
@@ -1279,12 +1435,11 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             filter_policies: default_filter_policies(),
             sst_block_size: None,
             sst_block_alignment: false,
-            #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
         }
     }
 
-    pub fn into_path_builder(self) -> CompactorBuilder<Path> {
+    pub fn into_path_builder(self) -> CompactorBuilder<Path, F> {
         CompactorBuilder {
             path: self.path.into(),
             main_object_store: self.main_object_store,
@@ -1302,7 +1457,6 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             filter_policies: self.filter_policies,
             sst_block_size: self.sst_block_size,
             sst_block_alignment: self.sst_block_alignment,
-            #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
         }
     }
@@ -1406,12 +1560,34 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     ///
     /// The builder instance for chaining.
     #[cfg(feature = "compaction_filters")]
-    pub fn with_compaction_filter_supplier(
-        mut self,
-        supplier: Arc<dyn CompactionFilterSupplier>,
-    ) -> Self {
+    pub fn with_compaction_filter_supplier<F2: CompactionFilterSupplier>(
+        self,
+        supplier: Arc<F2>,
+    ) -> CompactorBuilder<P, F2> {
+        CompactorBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            compaction_runtime: self.compaction_runtime,
+            options: self.options,
+            scheduler_supplier: self.scheduler_supplier,
+            expected_epoch: self.expected_epoch,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            closed_result: self.closed_result,
+            merge_operator: self.merge_operator,
+            fp_registry: self.fp_registry,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            compaction_filter_supplier: Some(supplier),
+        }
+    }
+
+    /// Sets `compaction_filter_supplier` without changing the builder type.
+    pub(crate) fn set_compaction_filter_supplier(&mut self, supplier: Arc<F>) {
         self.compaction_filter_supplier = Some(supplier);
-        self
     }
 
     /// Sets the SST block size the worker uses when it rewrites SSTs.
@@ -1434,7 +1610,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     }
 
     /// Builds and returns a Compactor instance.
-    pub fn build(self) -> Compactor {
+    pub fn build(self) -> Compactor<F> {
         let path: Path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -1485,7 +1661,6 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.fp_registry,
             self.closed_result,
             self.merge_operator,
-            #[cfg(feature = "compaction_filters")]
             self.compaction_filter_supplier,
         )
     }
@@ -1538,7 +1713,6 @@ impl<P: Into<Path>> CompactorBuilder<P> {
                 self.system_clock,
                 self.fp_registry,
                 self.merge_operator,
-                #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier,
             )
         });
@@ -1555,7 +1729,10 @@ impl<P: Into<Path>> CompactorBuilder<P> {
 /// Mirrors `CompactorBuilder`: the user supplies a DB path and object store,
 /// optionally overrides options/clock/seed/merge operator, then calls
 /// [`CompactionWorkerBuilder::build`].
-pub struct CompactionWorkerBuilder<P: Into<Path>> {
+pub struct CompactionWorkerBuilder<
+    P: Into<Path>,
+    F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+> {
     path: P,
     main_object_store: Arc<dyn ObjectStore>,
     worker_runtime: Option<Handle>,
@@ -1569,12 +1746,18 @@ pub struct CompactionWorkerBuilder<P: Into<Path>> {
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     sst_block_size: Option<SstBlockSize>,
     sst_block_alignment: bool,
-    #[cfg(feature = "compaction_filters")]
-    compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    compaction_filter_supplier: Option<Arc<F>>,
 }
 
 impl<P: Into<Path>> CompactionWorkerBuilder<P> {
     pub fn new(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
+        Self::new_generic(path, main_object_store)
+    }
+}
+
+impl<P: Into<Path>, F: CompactionFilterSupplier> CompactionWorkerBuilder<P, F> {
+    /// Creates a builder with the parameter types of this builder.
+    pub(crate) fn new_generic(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
             path,
             main_object_store,
@@ -1589,7 +1772,6 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
             filter_policies: default_filter_policies(),
             sst_block_size: None,
             sst_block_alignment: false,
-            #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
         }
     }
@@ -1669,12 +1851,31 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
     }
 
     #[cfg(feature = "compaction_filters")]
-    pub fn with_compaction_filter_supplier(
-        mut self,
-        supplier: Arc<dyn CompactionFilterSupplier>,
-    ) -> Self {
+    pub fn with_compaction_filter_supplier<F2: CompactionFilterSupplier>(
+        self,
+        supplier: Arc<F2>,
+    ) -> CompactionWorkerBuilder<P, F2> {
+        CompactionWorkerBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            worker_runtime: self.worker_runtime,
+            options: self.options,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            merge_operator: self.merge_operator,
+            fp_registry: self.fp_registry,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            compaction_filter_supplier: Some(supplier),
+        }
+    }
+
+    /// Sets `compaction_filter_supplier` without changing the builder type.
+    pub(crate) fn set_compaction_filter_supplier(&mut self, supplier: Arc<F>) {
         self.compaction_filter_supplier = Some(supplier);
-        self
     }
 
     pub async fn build(self) -> Result<CompactionWorker, crate::Error> {
@@ -1750,13 +1951,12 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
             self.system_clock,
             self.fp_registry,
             self.merge_operator,
-            #[cfg(feature = "compaction_filters")]
             self.compaction_filter_supplier,
         );
         task_executor
             .add_handler(
                 COMPACTION_WORKER_TASK_NAME.to_string(),
-                Box::new(handler),
+                handler,
                 rx,
                 &Handle::current(),
             )
@@ -1817,11 +2017,11 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
 ///     Ok(())
 /// }
 /// ```
-pub struct DbReaderBuilder<P: Into<Path>> {
+pub struct DbReaderBuilder<P: Into<Path>, R: wal::WalReader = wal::NoCustomWal> {
     path: P,
     object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
-    wal_reader: Option<Arc<dyn wal::WalReader>>,
+    wal_reader: Option<Arc<R>>,
     db_cache: Option<DbCacheAndScope>,
     mode: DbReaderMode,
     merge_operator: Option<MergeOperatorType>,
@@ -1854,7 +2054,9 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
         }
     }
+}
 
+impl<P: Into<Path>, R: wal::WalReader> DbReaderBuilder<P, R> {
     /// Sets how the reader chooses and refreshes database state.
     pub fn with_reader_mode(mut self, mode: DbReaderMode) -> Self {
         self.mode = mode;
@@ -1870,9 +2072,26 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
 
     /// Sets the WAL reader used to replay WAL rows. Use this to plug in a custom
     /// WAL implementation. SlateDB's object-store-backed WAL is used by default.
-    pub fn with_wal_reader(mut self, wal_reader: Arc<dyn wal::WalReader>) -> Self {
-        self.wal_reader = Some(wal_reader);
-        self
+    pub fn with_wal_reader<R2: wal::WalReader>(
+        self,
+        wal_reader: Arc<R2>,
+    ) -> DbReaderBuilder<P, R2> {
+        DbReaderBuilder {
+            path: self.path,
+            object_store: self.object_store,
+            wal_object_store: self.wal_object_store,
+            wal_reader: Some(wal_reader),
+            db_cache: self.db_cache,
+            mode: self.mode,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            segment_extractor: self.segment_extractor,
+            options: self.options,
+            system_clock: self.system_clock,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+        }
     }
 
     /// Sets the merge operator to use when reading merge operands.
@@ -1983,7 +2202,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     }
 
     /// Builds and returns a DbReader instance.
-    pub async fn build(self) -> Result<DbReader, crate::Error> {
+    pub async fn build(self) -> Result<DbReader<R>, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -2162,12 +2381,15 @@ impl CloneSourceSpec<(Bound<Bytes>, Bound<Bytes>)> {
 }
 
 /// A builder for configuring database clone operations.
-pub struct CloneBuilder<R: RangeBounds<Bytes> + Clone = (Bound<Bytes>, Bound<Bytes>)> {
+pub struct CloneBuilder<
+    R: RangeBounds<Bytes> + Clone = (Bound<Bytes>, Bound<Bytes>),
+    A: WalAdmin = wal::NoCustomWal,
+> {
     clone_path: Path,
     sources: Vec<CloneSourceSpec<R>>,
     object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
-    wal_admin: Option<Arc<dyn WalAdmin>>,
+    wal_admin: Option<Arc<A>>,
     system_clock: Option<Arc<dyn SystemClock>>,
     rand: Option<Arc<DbRand>>,
     projection_range: Option<R>,
@@ -2175,7 +2397,7 @@ pub struct CloneBuilder<R: RangeBounds<Bytes> + Clone = (Bound<Bytes>, Bound<Byt
     segment_projection: Option<SegmentProjectionFn>,
 }
 
-impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
+impl<R: RangeBounds<Bytes> + Clone, A: WalAdmin> CloneBuilder<R, A> {
     pub(crate) fn new(
         clone_path: Path,
         source: CloneSourceSpec<R>,
@@ -2215,9 +2437,24 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
         self
     }
 
-    pub fn with_wal_admin(mut self, wal_admin: Arc<dyn WalAdmin>) -> Self {
+    /// Sets the WAL admin without changing the builder type.
+    pub(crate) fn set_wal_admin(&mut self, wal_admin: Arc<A>) {
         self.wal_admin = Some(wal_admin);
-        self
+    }
+
+    pub fn with_wal_admin<A2: WalAdmin>(self, wal_admin: Arc<A2>) -> CloneBuilder<R, A2> {
+        CloneBuilder {
+            clone_path: self.clone_path,
+            sources: self.sources,
+            object_store: self.object_store,
+            wal_object_store: self.wal_object_store,
+            wal_admin: Some(wal_admin),
+            system_clock: self.system_clock,
+            rand: self.rand,
+            projection_range: self.projection_range,
+            segment_filter: self.segment_filter,
+            segment_projection: self.segment_projection,
+        }
     }
 
     pub fn with_projection_range(mut self, projection_range: Option<R>) -> Self {
@@ -2275,13 +2512,12 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
     /// Build and execute the clone operation.
     pub async fn build(self) -> Result<(), crate::Error> {
         let fp_registry = Arc::new(FailPointRegistry::new());
-        let wal_admin = if let Some(wal_admin) = self.wal_admin {
-            wal_admin
-        } else {
-            Arc::new(SlateDbWalAdmin::new(
+        let wal_admin = match self.wal_admin {
+            Some(wal_admin) => EitherWal::Custom(wal_admin),
+            None => EitherWal::Default(SlateDbWalAdmin::new(
                 self.wal_object_store.unwrap_or(self.object_store.clone()),
                 fp_registry.clone(),
-            ))
+            )),
         };
         crate::clone::create_clone(
             self.sources,
@@ -2383,6 +2619,7 @@ mod tests {
     use crate::instrumented_object_store::stats::REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT;
     use crate::manifest::store::{ManifestStore, StoredManifest};
     use crate::test_utils::FlakyObjectStore;
+    use crate::wal;
     use crate::wal::test_utils::FakeWalWriter;
     use crate::wal::{
         WalError, WalIterator, WalRows, WriterInit, WriterInitResult, WriterManifest,
@@ -2404,7 +2641,6 @@ mod tests {
 
     struct EmptyWalIterator;
 
-    #[async_trait::async_trait]
     impl WalIterator for EmptyWalIterator {
         async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
             Ok(None)
@@ -2415,16 +2651,18 @@ mod tests {
         called: Arc<AtomicBool>,
     }
 
-    #[async_trait::async_trait]
     impl WriterInit for RecordingWriterInit {
+        type Iterator = EmptyWalIterator;
+        type Writer = FakeWalWriter;
+
         async fn fence_and_init(
             &self,
             manifest: &mut WriterManifest,
-        ) -> Result<WriterInitResult, WalError> {
+        ) -> Result<WriterInitResult<EmptyWalIterator, FakeWalWriter>, WalError> {
             self.called.store(true, Ordering::Relaxed);
             Ok(WriterInitResult {
-                replay_iterator: Box::new(EmptyWalIterator),
-                wal_writer: Box::new(FakeWalWriter::new(manifest.replay_after_wal_id())),
+                replay_iterator: EmptyWalIterator,
+                wal_writer: FakeWalWriter::new(manifest.replay_after_wal_id()),
             })
         }
     }
@@ -2535,9 +2773,9 @@ mod tests {
             let called = Arc::new(AtomicBool::new(false));
             let result = crate::Db::builder(path, object_store.clone())
                 .with_epoch_claim(EpochClaim::AssignIfGreater(epoch))
-                .with_wal_writer(Box::new(RecordingWriterInit {
+                .with_wal_writer(RecordingWriterInit {
                     called: Arc::clone(&called),
-                }))
+                })
                 .build()
                 .await;
             assert!(matches!(
@@ -2569,9 +2807,9 @@ mod tests {
             garbage_collector_options: None,
             ..Settings::default()
         })
-        .with_wal_writer(Box::new(RecordingWriterInit {
+        .with_wal_writer(RecordingWriterInit {
             called: Arc::clone(&called),
-        }))
+        })
         .build()
         .await
         .expect("failed to build db");
@@ -2933,7 +3171,7 @@ mod tests {
     }
 
     async fn clone_db(parent: &str, child: &str, object_store: Arc<dyn ObjectStore>) {
-        super::CloneBuilder::new(
+        super::CloneBuilder::<_, wal::NoCustomWal>::new(
             Path::from(child),
             crate::CloneSourceSpec::new(Path::from(parent)),
             object_store,

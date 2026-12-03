@@ -11,16 +11,27 @@ use std::sync::Arc;
 use super::filter::retain_allowed_by_gc_filter;
 use super::{GcFilter, GcStats, GcTask, GC_DELETE_CONCURRENCY};
 
-#[derive(Clone)]
-pub(crate) struct ManifestGcTask {
+pub(crate) struct ManifestGcTask<G: GcFilter> {
     manifest_store: Arc<ManifestStore>,
     stats: Arc<GcStats>,
     manifest_options: GarbageCollectorDirectoryOptions,
-    gc_filter: Option<Arc<dyn GcFilter>>,
+    gc_filter: Option<Arc<G>>,
     boundary_files_enabled: bool,
 }
 
-impl std::fmt::Debug for ManifestGcTask {
+impl<G: GcFilter> Clone for ManifestGcTask<G> {
+    fn clone(&self) -> Self {
+        Self {
+            manifest_store: self.manifest_store.clone(),
+            stats: self.stats.clone(),
+            manifest_options: self.manifest_options,
+            gc_filter: self.gc_filter.clone(),
+            boundary_files_enabled: self.boundary_files_enabled,
+        }
+    }
+}
+
+impl<G: GcFilter> std::fmt::Debug for ManifestGcTask<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManifestGcTask")
             .field("manifest_options", &self.manifest_options)
@@ -29,12 +40,12 @@ impl std::fmt::Debug for ManifestGcTask {
     }
 }
 
-impl ManifestGcTask {
+impl<G: GcFilter> ManifestGcTask<G> {
     pub(super) fn new(
         manifest_store: Arc<ManifestStore>,
         stats: Arc<GcStats>,
         manifest_options: GarbageCollectorDirectoryOptions,
-        gc_filter: Option<Arc<dyn GcFilter>>,
+        gc_filter: Option<Arc<G>>,
         boundary_files_enabled: bool,
     ) -> Self {
         ManifestGcTask {
@@ -87,7 +98,7 @@ impl ManifestGcTask {
     }
 }
 
-impl GcTask for ManifestGcTask {
+impl<G: GcFilter> GcTask for ManifestGcTask<G> {
     /// Collect garbage from the manifest store. This will delete any manifests
     /// that are older than the minimum age specified in the options.
     async fn collect(&self, utc_now: DateTime<Utc>) -> Result<(), SlateDBError> {
@@ -163,11 +174,11 @@ impl GcTask for ManifestGcTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::garbage_collector::NoGcFilter;
     use crate::manifest::{
         store::{ManifestStore, StoredManifest},
         ManifestCore,
     };
-    use async_trait::async_trait;
     use chrono::TimeDelta;
     use object_store::{local::LocalFileSystem, memory::InMemory, path::Path, ObjectStoreExt};
     use slatedb_common::clock::DefaultSystemClock;
@@ -179,7 +190,6 @@ mod tests {
 
     struct DenyAllGcFilter;
 
-    #[async_trait]
     impl GcFilter for DenyAllGcFilter {
         async fn filter(&self, _candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata> {
             HashSet::new()
@@ -210,7 +220,7 @@ mod tests {
             .unwrap();
 
         let recorder = MetricsRecorderHelper::noop();
-        let task = ManifestGcTask::new(
+        let task = ManifestGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -268,7 +278,7 @@ mod tests {
             .unwrap();
 
         let recorder = MetricsRecorderHelper::noop();
-        let task = ManifestGcTask::new(
+        let task = ManifestGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -331,7 +341,7 @@ mod tests {
                 interval: None,
                 dry_run: false,
             },
-            Some(Arc::new(DenyAllGcFilter) as Arc<dyn GcFilter>),
+            Some(Arc::new(DenyAllGcFilter)),
             true,
         );
         task.collect(Utc::now() + TimeDelta::hours(1))
@@ -379,7 +389,7 @@ mod tests {
 
         let metrics = Arc::new(DefaultMetricsRecorder::new());
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
-        let task = ManifestGcTask::new(
+        let task = ManifestGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -421,7 +431,7 @@ mod tests {
 
         let metrics = Arc::new(DefaultMetricsRecorder::new());
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
-        let task = ManifestGcTask::new(
+        let task = ManifestGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {
@@ -476,7 +486,7 @@ mod tests {
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
         let stats = Arc::new(GcStats::new(&recorder));
         stats.gc_manifest_versions.set(-1);
-        let mut task = ManifestGcTask::new(
+        let mut task = ManifestGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             stats,
             GarbageCollectorDirectoryOptions {
@@ -549,7 +559,7 @@ mod tests {
 
         let metrics = Arc::new(DefaultMetricsRecorder::new());
         let recorder = MetricsRecorderHelper::new(metrics.clone(), Default::default());
-        let task = ManifestGcTask::new(
+        let task = ManifestGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             Arc::new(GcStats::new(&recorder)),
             GarbageCollectorDirectoryOptions {

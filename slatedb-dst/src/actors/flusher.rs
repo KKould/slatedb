@@ -1,7 +1,6 @@
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use log::info;
 use rand::RngExt;
 use slatedb::config::{FlushOptions, FlushType};
@@ -33,7 +32,6 @@ impl FlusherActor {
     }
 }
 
-#[async_trait]
 impl Actor for FlusherActor {
     /// Executes one explicit memtable flush and one deterministic sleep.
     #[instrument(level = "debug", skip_all, fields(name = %ctx.name()))]

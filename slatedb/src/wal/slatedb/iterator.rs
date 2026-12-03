@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use log::error;
 use slatedb_common::clock::SystemClock;
 use tokio::sync::watch;
@@ -22,22 +21,32 @@ use super::resource_limiter::ResourceLimiter;
 use super::sst_iterator::{SpawnFetchResult, WalSstIterator, WalSstIteratorOptions};
 use super::store::{WalFileId, WalTableStore};
 
-#[async_trait]
-pub(crate) trait ManifestReader: Send + Sync + 'static {
-    async fn manifest(&self) -> Result<VersionedManifest, SlateDBError>;
+/// Reads the latest manifest for a WAL iterator.
+pub(crate) enum ManifestReader {
+    /// Reads the manifest that a local database publishes in its status.
+    Status(watch::Receiver<DbStatus>),
+    /// Reads the latest manifest from object storage.
+    Store(ManifestStore),
 }
 
-#[async_trait]
-impl ManifestReader for watch::Receiver<DbStatus> {
-    async fn manifest(&self) -> Result<VersionedManifest, SlateDBError> {
-        Ok(self.borrow().current_manifest.clone())
+impl ManifestReader {
+    pub(crate) async fn manifest(&self) -> Result<VersionedManifest, SlateDBError> {
+        match self {
+            Self::Status(rx) => Ok(rx.borrow().current_manifest.clone()),
+            Self::Store(store) => store.read_latest_manifest().await,
+        }
     }
 }
 
-#[async_trait]
-impl ManifestReader for ManifestStore {
-    async fn manifest(&self) -> Result<VersionedManifest, SlateDBError> {
-        self.read_latest_manifest().await
+impl From<watch::Receiver<DbStatus>> for ManifestReader {
+    fn from(rx: watch::Receiver<DbStatus>) -> Self {
+        Self::Status(rx)
+    }
+}
+
+impl From<ManifestStore> for ManifestReader {
+    fn from(store: ManifestStore) -> Self {
+        Self::Store(store)
     }
 }
 
@@ -182,7 +191,7 @@ impl CurrentWalFile {
 /// materialized at a time. For an unbounded end, open tasks poll their assigned
 /// future WAL IDs until the files appear or the manifest proves that a missing
 /// file was truncated.
-pub(crate) struct SlateDbWalIterator {
+pub struct SlateDbWalIterator {
     sst_iter_options: WalSstIteratorOptions,
     preload_limit: usize,
     end_bound: WalIteratorEndBound,
@@ -203,7 +212,7 @@ pub(crate) struct SlateDbWalIterator {
 pub(crate) enum WalIteratorEndBound {
     Exclusive(u64),
     Unbounded {
-        manifest_reader: Arc<dyn ManifestReader>,
+        manifest_reader: Arc<ManifestReader>,
         poll_interval: Duration,
         system_clock: Arc<dyn SystemClock>,
     },
@@ -449,7 +458,6 @@ impl SlateDbWalIterator {
     }
 }
 
-#[async_trait]
 impl WalIteratorTrait for SlateDbWalIterator {
     /// Get the next set of writes from the WAL files in the range. Each returned
     /// [`WalRows`] holds the rows of one WAL file; a WAL file with no rows
@@ -701,7 +709,7 @@ mod tests {
         let mut wal_iter = SlateDbWalIterator::range(
             1,
             WalIteratorEndBound::Unbounded {
-                manifest_reader: Arc::new(status_manager.subscribe()),
+                manifest_reader: Arc::new(status_manager.subscribe().into()),
                 poll_interval: Duration::from_millis(10),
                 system_clock: Arc::new(DefaultSystemClock::new()),
             },
@@ -750,7 +758,7 @@ mod tests {
         let mut wal_iter = SlateDbWalIterator::range(
             1,
             WalIteratorEndBound::Unbounded {
-                manifest_reader: Arc::new(status_manager.subscribe()),
+                manifest_reader: Arc::new(status_manager.subscribe().into()),
                 poll_interval: Duration::from_millis(10),
                 system_clock: Arc::new(DefaultSystemClock::new()),
             },

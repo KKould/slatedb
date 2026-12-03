@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use object_store::path::Path;
-use slatedb::wal::WalReader as _;
+use slatedb::wal::{WalIterator as _, WalReader as _};
 use tokio::sync::Mutex;
 
 use crate::error::Error;
@@ -76,11 +76,11 @@ impl From<slatedb::wal::WalRows> for WalRows {
 /// Live iterator over SlateDB WAL files starting at a required WAL file ID.
 #[derive(uniffi::Object)]
 pub struct SlateDbWalIterator {
-    inner: Mutex<Box<dyn slatedb::wal::WalIterator>>,
+    inner: Mutex<slatedb::wal::SlateDbWalIterator>,
 }
 
 impl SlateDbWalIterator {
-    fn new(inner: Box<dyn slatedb::wal::WalIterator>) -> Self {
+    fn new(inner: slatedb::wal::SlateDbWalIterator) -> Self {
         Self {
             inner: Mutex::new(inner),
         }

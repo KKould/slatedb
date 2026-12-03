@@ -3,7 +3,6 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use parking_lot::Mutex;
 use slatedb::admin::{Admin, CloneSourceSpec};
 use slatedb::config::{
@@ -56,7 +55,6 @@ struct BTreeMapWalIterator {
     batches: VecDeque<(u64, Vec<RowEntry>)>,
 }
 
-#[async_trait]
 impl WalIterator for BTreeMapWalIterator {
     async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
         Ok(self.batches.pop_front().map(|(wal_file_id, rows)| WalRows {
@@ -66,12 +64,13 @@ impl WalIterator for BTreeMapWalIterator {
     }
 }
 
-#[async_trait]
 impl WalReader for BTreeMapWal {
+    type Iterator = BTreeMapWalIterator;
+
     async fn iterator(
         &self,
         wal_file_id_range: WalFileRange,
-    ) -> Result<Box<dyn WalIterator>, WalError> {
+    ) -> Result<BTreeMapWalIterator, WalError> {
         let WalFileRange(start, end) = wal_file_id_range;
         let batches = self
             .files
@@ -79,7 +78,7 @@ impl WalReader for BTreeMapWal {
             .range((start, end))
             .map(|(id, batch)| (*id, batch.clone()))
             .collect();
-        Ok(Box::new(BTreeMapWalIterator { batches }))
+        Ok(BTreeMapWalIterator { batches })
     }
 
     async fn last_wal_file_id(&self, replay_after_wal_id: u64) -> Result<u64, WalError> {
@@ -149,7 +148,6 @@ impl BTreeMapWalWriter {
     }
 }
 
-#[async_trait]
 impl WalWriter for BTreeMapWalWriter {
     async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError> {
         if self.observer.state.lock().status.closed_reason.is_some() {
@@ -207,12 +205,14 @@ impl WalWriter for BTreeMapWalWriter {
     }
 }
 
-#[async_trait]
 impl WriterInit for BTreeMapWal {
+    type Iterator = BTreeMapWalIterator;
+    type Writer = BTreeMapWalWriter;
+
     async fn fence_and_init(
         &self,
         manifest: &mut WriterManifest,
-    ) -> Result<WriterInitResult, WalError> {
+    ) -> Result<WriterInitResult<BTreeMapWalIterator, BTreeMapWalWriter>, WalError> {
         let replay_after_wal_id = manifest.replay_after_wal_id();
         let start = replay_after_wal_id.checked_add(1).ok_or_else(|| {
             WalError::InternalError(Arc::new(std::io::Error::other("WAL replay range overflow")))
@@ -230,7 +230,7 @@ impl WriterInit for BTreeMapWal {
 
         Ok(WriterInitResult {
             replay_iterator,
-            wal_writer: Box::new(BTreeMapWalWriter::new(self.clone())),
+            wal_writer: BTreeMapWalWriter::new(self.clone()),
         })
     }
 }
@@ -249,7 +249,6 @@ fn range_contains(range: &WalFileRange, wal_file_id: u64) -> bool {
     starts_before && ends_after
 }
 
-#[async_trait]
 impl WalGc for BTreeMapWal {
     async fn collect(
         &self,
@@ -285,9 +284,10 @@ impl BTreeMapWalAdmin {
     }
 }
 
-#[async_trait]
 impl WalAdmin for BTreeMapWalAdmin {
-    fn garbage_collector(&self, path: &Path) -> Arc<dyn WalGc> {
+    type Gc = BTreeMapWal;
+
+    fn garbage_collector(&self, path: &Path) -> Arc<BTreeMapWal> {
         Arc::new(self.wal(path))
     }
 
@@ -347,7 +347,7 @@ fn test_settings() -> Settings {
 async fn open_db(path: Path, object_store: Arc<dyn ObjectStore>, wal: BTreeMapWal) -> Db {
     Db::builder(path, object_store)
         .with_settings(test_settings())
-        .with_wal_writer(Box::new(wal))
+        .with_wal_writer(wal)
         .build()
         .await
         .expect("failed to open database with custom WAL")

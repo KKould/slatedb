@@ -3335,7 +3335,6 @@ dependencies = [
 name = "slatedb-common"
 version = "0.18.1"
 dependencies = [
- "async-trait",
  "bytes",
  "chrono",
  "log",

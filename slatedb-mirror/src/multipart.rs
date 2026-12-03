@@ -11,7 +11,7 @@ use object_store::path::Path;
 use object_store::{
     Attributes, MultipartUpload, ObjectMeta, PutMultipartOptions, PutPayload, PutResult, UploadPart,
 };
-use slatedb_common::vfs::VfsWriter;
+use slatedb_common::vfs::{Vfs, VfsWriter};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -44,8 +44,8 @@ pub(crate) fn committed(
 
 /// Starts a multipart upload that also writes the object locally. The caller
 /// has already checked that the policy routes `path` to `Mirror`.
-pub(crate) async fn start(
-    inner: Arc<Inner>,
+pub(crate) async fn start<V: Vfs>(
+    inner: Arc<Inner<V>>,
     path: &Path,
     opts: PutMultipartOptions,
 ) -> object_store::Result<Box<dyn MultipartUpload>> {
@@ -97,8 +97,8 @@ pub(crate) async fn start(
 ///
 /// This runs in its own task so that local writes don't depend on anyone
 /// polling the part futures. Aborting the task closes the file.
-async fn write_parts(
-    mut writer: Box<dyn VfsWriter>,
+async fn write_parts<W: VfsWriter>(
+    mut writer: W,
     mut parts: mpsc::UnboundedReceiver<Part>,
 ) -> io::Result<()> {
     let mut failed: Option<Arc<io::Error>> = None;
@@ -125,8 +125,8 @@ async fn write_parts(
     }
 }
 
-struct MirrorUpload {
-    inner: Arc<Inner>,
+struct MirrorUpload<V: Vfs> {
+    inner: Arc<Inner<V>>,
     upload: Box<dyn MultipartUpload>,
     path: Path,
     name: LocalName,
@@ -137,11 +137,11 @@ struct MirrorUpload {
     writes: Option<JoinHandle<io::Result<()>>>,
     size: u64,
     /// `None` once the upload is finished.
-    temp: Option<TempFile>,
+    temp: Option<TempFile<V>>,
     ticket: Option<Ticket>,
 }
 
-impl fmt::Debug for MirrorUpload {
+impl<V: Vfs> fmt::Debug for MirrorUpload<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MirrorUpload")
             .field("path", &self.path)
@@ -150,7 +150,7 @@ impl fmt::Debug for MirrorUpload {
     }
 }
 
-impl MirrorUpload {
+impl<V: Vfs> MirrorUpload<V> {
     /// Closes and removes the local file and releases the path.
     async fn discard(&mut self) {
         self.parts.take();
@@ -179,7 +179,7 @@ impl MirrorUpload {
     }
 }
 
-impl Drop for MirrorUpload {
+impl<V: Vfs> Drop for MirrorUpload<V> {
     fn drop(&mut self) {
         // Stop writing, and remove the file once it's closed.
         if let Some(writes) = self.writes.take() {
@@ -194,7 +194,7 @@ impl Drop for MirrorUpload {
 }
 
 #[async_trait]
-impl MultipartUpload for MirrorUpload {
+impl<V: Vfs> MultipartUpload for MirrorUpload<V> {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         self.size += data.content_length() as u64;
 

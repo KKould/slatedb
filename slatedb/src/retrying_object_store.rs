@@ -1030,7 +1030,6 @@ mod tests {
             attempts: AtomicUsize,
         }
 
-        #[async_trait::async_trait]
         impl MirrorPolicy for FailingObserver {
             fn read_route(&self, _: &Path, _: &GetOptions) -> object_store::Result<ReadRoute> {
                 Ok(ReadRoute::Remote)
@@ -1049,11 +1048,11 @@ mod tests {
                 Ok(MultipartRoute::Remote)
             }
 
-            async fn observe(
+            async fn observe<V: slatedb_common::vfs::Vfs>(
                 &self,
                 _: &Path,
                 _: &Bytes,
-                _: &MirrorHandle,
+                _: &MirrorHandle<V>,
             ) -> object_store::Result<()> {
                 Err(object_store::Error::Generic {
                     store: "test",

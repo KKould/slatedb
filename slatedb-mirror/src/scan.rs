@@ -12,9 +12,10 @@ use object_store::path::Path;
 use crate::inner::Inner;
 use crate::layout::{classify, split_path, FileKind, LocalName, LocalObject};
 use crate::startup::IO_CONCURRENCY;
+use slatedb_common::vfs::Vfs;
 
 /// Scans every `interval`, starting immediately. Runs until cancelled.
-pub(crate) async fn run(inner: Arc<Inner>, interval: Duration) {
+pub(crate) async fn run<V: Vfs>(inner: Arc<Inner<V>>, interval: Duration) {
     let clock = Arc::clone(&inner.clock);
     let mut ticker = clock.ticker(interval);
     loop {
@@ -30,7 +31,7 @@ pub(crate) async fn run(inner: Arc<Inner>, interval: Duration) {
 /// copy the map is missing still gets cleaned up. We collect local file names
 /// before listing remote objects so concurrent additions cannot be mistaken for
 /// remote deletions.
-pub(crate) async fn scan(inner: &Inner) -> usize {
+pub(crate) async fn scan<V: Vfs>(inner: &Inner<V>) -> usize {
     let files = match inner.vfs.list(&inner.root).await {
         Ok(files) => files,
         Err(err) => {
@@ -137,7 +138,7 @@ pub(crate) async fn scan(inner: &Inner) -> usize {
 
 /// Returns the object path of the data file `name` from its `.meta` file, or
 /// `None` if it can't be read or doesn't match. Startup removes such files.
-async fn local_path(inner: &Inner, name: &str) -> Option<Path> {
+async fn local_path<V: Vfs>(inner: &Inner<V>, name: &str) -> Option<Path> {
     let bytes = match inner.vfs.read(&inner.file(&format!("{name}.meta"))).await {
         Ok(bytes) => bytes,
         // Removed since the listing.

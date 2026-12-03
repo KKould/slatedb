@@ -76,7 +76,7 @@
 //!
 //!     async fn cleanup(
 //!         &mut self,
-//!         mut messages: BoxStream<'async_trait, Message>,
+//!         mut messages: BoxStream<'_, Message>,
 //!         result: Result<(), SlateDBError>,
 //!     ) -> Result<(), SlateDBError> {
 //!         match result {
@@ -119,7 +119,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use crossbeam_skiplist::SkipMap;
 use fail_parallel::{fail_point, FailPointRegistry};
 use futures::{
@@ -183,24 +182,33 @@ impl<T: Send> MessageTickerDef<T> {
 /// returns the corresponding message. Pending notifications are dropped on
 /// shutdown; handlers should check notification sources explicitly in
 /// [`cleanup`](MessageHandler::cleanup) if needed.
-#[async_trait]
 pub(crate) trait Notifier<T: Send>: Send {
-    async fn notify(&mut self) -> T;
+    fn notify(&mut self) -> impl Future<Output = T> + Send;
+}
+
+/// A [Notifier] for handlers that have no notifiers. It has no values.
+pub(crate) enum NoNotifier {}
+
+impl<T: Send> Notifier<T> for NoNotifier {
+    async fn notify(&mut self) -> T {
+        match *self {}
+    }
 }
 
 /// Wraps a [Notifier] so its futures can be collected into a
 /// [FuturesUnordered], returning `&mut self` alongside the message so the
 /// caller can push the next future back in.
-struct DispatcherNotifier<T: Send> {
-    inner: Box<dyn Notifier<T>>,
+struct DispatcherNotifier<N> {
+    inner: N,
 }
 
-impl<T: Send> DispatcherNotifier<T> {
-    fn next(&mut self) -> Pin<Box<dyn Future<Output = (T, &mut Self)> + Send + '_>> {
-        Box::pin(async move {
-            let msg = self.inner.notify().await;
-            (msg, self)
-        })
+impl<N> DispatcherNotifier<N> {
+    async fn next<T: Send>(&mut self) -> (T, &mut Self)
+    where
+        N: Notifier<T>,
+    {
+        let msg = self.inner.notify().await;
+        (msg, self)
     }
 }
 
@@ -213,8 +221,8 @@ impl<T: Send> DispatcherNotifier<T> {
 /// it is responsible for running the main event loop. The function receives messages
 /// from the [async_channel::Receiver<T>] and from any [MessageDispatcherTicker]s, and
 /// passes them to the [MessageHandler] for processing.
-struct MessageDispatcher<T: Send + std::fmt::Debug> {
-    handler: Box<dyn MessageHandler<T>>,
+struct MessageDispatcher<T: Send + std::fmt::Debug, H: MessageHandler<T>> {
+    handler: H,
     rx: async_channel::Receiver<T>,
     clock: Arc<dyn SystemClock>,
     cancellation_token: CancellationToken,
@@ -222,7 +230,7 @@ struct MessageDispatcher<T: Send + std::fmt::Debug> {
     fp_registry: Arc<FailPointRegistry>,
 }
 
-impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
+impl<T: Send + std::fmt::Debug, H: MessageHandler<T>> MessageDispatcher<T, H> {
     /// Creates a new [MessageDispatcher]. Messages sent to the channel are passed to
     /// the [MessageHandler] for processing.
     ///
@@ -234,7 +242,7 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
     /// * `cancellation_token`: The [CancellationToken] to use for shutdown.
     #[allow(dead_code)]
     fn new(
-        handler: Box<dyn MessageHandler<T>>,
+        handler: H,
         rx: async_channel::Receiver<T>,
         clock: Arc<dyn SystemClock>,
         cancellation_token: CancellationToken,
@@ -456,8 +464,11 @@ impl<'a, T: Send> MessageDispatcherTicker<'a, T> {
 ///
 /// It is safe to return errors on failure or panic; the [MessageDispatcher] and
 /// [MessageHandlerExecutor] will handle them appropriately.
-#[async_trait]
 pub(crate) trait MessageHandler<T: Send>: Send {
+    /// The [Notifier] type returned by [`notifiers`](Self::notifiers). Use
+    /// [NoNotifier] if the handler has no notifiers.
+    type Notifier: Notifier<T>;
+
     /// Defines message ticker schedules. [MessageDispatcher::run] instantiates a
     /// [MessageDispatcherTicker] for each ticker defined here. Whenever each ticker
     /// ticks, the message factory generates a message, and [MessageDispatcher] sends the
@@ -480,7 +491,7 @@ pub(crate) trait MessageHandler<T: Send>: Send {
     /// notifier's [`notify`](Notifier::notify) resolves, the produced message
     /// is passed to [`handle`](Self::handle). Called once before the dispatcher
     /// loop starts.
-    fn notifiers(&mut self) -> Vec<Box<dyn Notifier<T>>> {
+    fn notifiers(&mut self) -> Vec<Self::Notifier> {
         vec![]
     }
 
@@ -497,7 +508,7 @@ pub(crate) trait MessageHandler<T: Send>: Send {
     /// ## Returns
     ///
     /// The [Result] after handling the message.
-    async fn handle(&mut self, message: T) -> Result<(), SlateDBError>;
+    fn handle(&mut self, message: T) -> impl Future<Output = Result<(), SlateDBError>> + Send;
 
     /// Cleans up resources. This method should not be used to continue processing
     /// messages or writing to the database.
@@ -513,11 +524,11 @@ pub(crate) trait MessageHandler<T: Send>: Send {
     /// ## Returns
     ///
     /// The [Result] after cleaning up resources.
-    async fn cleanup(
+    fn cleanup(
         &mut self,
-        messages: BoxStream<'async_trait, T>,
+        messages: BoxStream<'_, T>,
         result: Result<(), SlateDBError>,
-    ) -> Result<(), SlateDBError>;
+    ) -> impl Future<Output = Result<(), SlateDBError>> + Send;
 }
 
 /// A builder data structure for [MessageHandlerExecutor]. The executor creates a
@@ -696,7 +707,7 @@ impl MessageHandlerExecutor {
     pub(crate) fn add_handler<T: Send + std::fmt::Debug + 'static>(
         &self,
         name: String,
-        handler: Box<dyn MessageHandler<T>>,
+        handler: impl MessageHandler<T> + 'static,
         rx: async_channel::Receiver<T>,
         handle: &Handle,
     ) -> Result<(), SlateDBError> {
@@ -722,10 +733,13 @@ impl MessageHandlerExecutor {
     /// - `Ok(())` if the group was successfully added.
     /// - Err([SlateDBError::BackgroundTaskExists]) if a group with the same name already exists.
     /// - Err([SlateDBError::BackgroundTaskExecutorStarted]) if the executor is already started.
-    pub(crate) fn add_handlers<T: Send + std::fmt::Debug + 'static>(
+    pub(crate) fn add_handlers<
+        T: Send + std::fmt::Debug + 'static,
+        H: MessageHandler<T> + 'static,
+    >(
         &self,
         name: String,
-        handlers: Vec<Box<dyn MessageHandler<T>>>,
+        handlers: Vec<H>,
         rx: async_channel::Receiver<T>,
         handle: &Handle,
     ) -> Result<(), SlateDBError> {
@@ -959,8 +973,9 @@ mod test {
         }
     }
 
-    #[async_trait::async_trait]
     impl MessageHandler<TestMessage> for TestHandler {
+        type Notifier = crate::dispatcher::NoNotifier;
+
         fn tickers(&mut self) -> Vec<MessageTickerDef<TestMessage>> {
             let mut tickers: Vec<MessageTickerDef<TestMessage>> = vec![];
             for (interval, id) in self.tickers.iter() {
@@ -983,7 +998,7 @@ mod test {
 
         async fn cleanup(
             &mut self,
-            mut messages: BoxStream<'async_trait, TestMessage>,
+            mut messages: BoxStream<'_, TestMessage>,
             result: Result<(), SlateDBError>,
         ) -> Result<(), SlateDBError> {
             self.cleanup_called.write(result);
@@ -1024,12 +1039,8 @@ mod test {
             .add_ticker(Duration::from_millis(100), 1)
             .with_jitter(0.5, Arc::new(DbRand::new(0)));
         let cancellation_token = CancellationToken::new();
-        let mut dispatcher = MessageDispatcher::new(
-            Box::new(handler),
-            rx,
-            clock.clone(),
-            cancellation_token.clone(),
-        );
+        let mut dispatcher =
+            MessageDispatcher::new(handler, rx, clock.clone(), cancellation_token.clone());
         let join = tokio::spawn(async move { dispatcher.run().await });
         wait_for_message_count(log.clone(), 1).await;
         assert_eq!(
@@ -1093,13 +1104,9 @@ mod test {
             .add_clock_schedule(5); // Advance clock by 5ms after first message
         let cancellation_token = CancellationToken::new();
         let fp = Arc::new(FailPointRegistry::default());
-        let mut dispatcher = MessageDispatcher::new(
-            Box::new(handler),
-            rx,
-            clock.clone(),
-            cancellation_token.clone(),
-        )
-        .with_fp_registry(fp.clone());
+        let mut dispatcher =
+            MessageDispatcher::new(handler, rx, clock.clone(), cancellation_token.clone())
+                .with_fp_registry(fp.clone());
 
         // Pause the dispatcher run loop to prevent first ticker from firing immediately
         fail_parallel::cfg(fp.clone(), "dispatcher-run-loop", "pause").unwrap();
@@ -1158,12 +1165,7 @@ mod test {
         fail_parallel::cfg(fp_registry.clone(), "dispatcher-run-loop", "1*off->return").unwrap();
         fail_parallel::cfg(fp_registry.clone(), "dispatcher-cleanup", "pause").unwrap();
         task_executor
-            .add_handler(
-                "test".to_string(),
-                Box::new(handler),
-                rx,
-                &Handle::current(),
-            )
+            .add_handler("test".to_string(), handler, rx, &Handle::current())
             .expect("spawn failed");
         task_executor
             .monitor_on(&Handle::current())
@@ -1222,11 +1224,11 @@ mod test {
         task_executor
             .add_handler(
                 "removed".to_string(),
-                Box::new(TestHandler::new(
+                TestHandler::new(
                     Arc::new(Mutex::new(Vec::new())),
                     removed_cleanup.clone(),
                     clock.clone(),
-                )),
+                ),
                 removed_rx,
                 &Handle::current(),
             )
@@ -1234,11 +1236,11 @@ mod test {
         task_executor
             .add_handler(
                 "retained".to_string(),
-                Box::new(TestHandler::new(
+                TestHandler::new(
                     Arc::new(Mutex::new(Vec::new())),
                     retained_cleanup.clone(),
                     clock,
-                )),
+                ),
                 retained_rx,
                 &Handle::current(),
             )
@@ -1295,13 +1297,9 @@ mod test {
             .add_ticker(Duration::from_millis(5), 1);
         let cancellation_token = CancellationToken::new();
         let fp_registry = Arc::new(FailPointRegistry::default());
-        let mut dispatcher = MessageDispatcher::new(
-            Box::new(handler),
-            rx,
-            clock.clone(),
-            cancellation_token.clone(),
-        )
-        .with_fp_registry(fp_registry.clone());
+        let mut dispatcher =
+            MessageDispatcher::new(handler, rx, clock.clone(), cancellation_token.clone())
+                .with_fp_registry(fp_registry.clone());
         fail_parallel::cfg(fp_registry.clone(), "dispatcher-run-loop", "pause").unwrap();
         let join = tokio::spawn(async move { dispatcher.run().await });
 
@@ -1366,13 +1364,9 @@ mod test {
             .add_clock_schedule(1); // 21ms
         let cancellation_token = CancellationToken::new();
         let fp_registry = Arc::new(FailPointRegistry::default());
-        let mut dispatcher = MessageDispatcher::new(
-            Box::new(handler),
-            rx,
-            clock.clone(),
-            cancellation_token.clone(),
-        )
-        .with_fp_registry(fp_registry.clone());
+        let mut dispatcher =
+            MessageDispatcher::new(handler, rx, clock.clone(), cancellation_token.clone())
+                .with_fp_registry(fp_registry.clone());
         fail_parallel::cfg(fp_registry.clone(), "dispatcher-run-loop", "pause").unwrap();
         let join = tokio::spawn(async move { dispatcher.run().await });
         assert_eq!(log.lock().unwrap().len(), 0);
@@ -1441,13 +1435,9 @@ mod test {
             .add_clock_schedule(3); // 15
         let cancellation_token = CancellationToken::new();
         let fp_registry = Arc::new(FailPointRegistry::default());
-        let mut dispatcher = MessageDispatcher::new(
-            Box::new(handler),
-            rx,
-            clock.clone(),
-            cancellation_token.clone(),
-        )
-        .with_fp_registry(fp_registry.clone());
+        let mut dispatcher =
+            MessageDispatcher::new(handler, rx, clock.clone(), cancellation_token.clone())
+                .with_fp_registry(fp_registry.clone());
         fail_parallel::cfg(fp_registry.clone(), "dispatcher-run-loop", "pause").unwrap();
         let join = tokio::spawn(async move { dispatcher.run().await });
         assert_eq!(log.lock().unwrap().len(), 0);
@@ -1516,13 +1506,9 @@ mod test {
             .add_clock_schedule(0); // 21 (process second)
         let cancellation_token = CancellationToken::new();
         let fp_registry = Arc::new(FailPointRegistry::default());
-        let mut dispatcher = MessageDispatcher::new(
-            Box::new(handler),
-            rx,
-            clock.clone(),
-            cancellation_token.clone(),
-        )
-        .with_fp_registry(fp_registry.clone());
+        let mut dispatcher =
+            MessageDispatcher::new(handler, rx, clock.clone(), cancellation_token.clone())
+                .with_fp_registry(fp_registry.clone());
         fail_parallel::cfg(fp_registry.clone(), "dispatcher-run-loop", "pause").unwrap();
         let join = tokio::spawn(async move { dispatcher.run().await });
         assert_eq!(log.lock().unwrap().len(), 0);
@@ -1568,8 +1554,9 @@ mod test {
             cleanup_called: WatchableOnceCell<Result<(), SlateDBError>>,
         }
 
-        #[async_trait::async_trait]
         impl MessageHandler<u8> for PanicHandler {
+            type Notifier = crate::dispatcher::NoNotifier;
+
             fn tickers(&mut self) -> Vec<MessageTickerDef<u8>> {
                 vec![]
             }
@@ -1580,7 +1567,7 @@ mod test {
 
             async fn cleanup(
                 &mut self,
-                mut messages: BoxStream<'async_trait, u8>,
+                mut messages: BoxStream<'_, u8>,
                 result: Result<(), SlateDBError>,
             ) -> Result<(), SlateDBError> {
                 // Record the shutdown result and drain any pending messages
@@ -1600,12 +1587,7 @@ mod test {
 
         // Spawn the panic task
         task_executor
-            .add_handler(
-                "test".to_string(),
-                Box::new(handler),
-                rx,
-                &Handle::current(),
-            )
+            .add_handler("test".to_string(), handler, rx, &Handle::current())
             .expect("failed to spawn task");
 
         // Monitor the executor
@@ -1661,12 +1643,7 @@ mod test {
 
         // Spawn the task and monitor
         task_executor
-            .add_handler(
-                "test".to_string(),
-                Box::new(handler),
-                rx,
-                &Handle::current(),
-            )
+            .add_handler("test".to_string(), handler, rx, &Handle::current())
             .expect("failed to spawn task");
         task_executor
             .monitor_on(&Handle::current())
@@ -1740,8 +1717,9 @@ mod test {
         }
     }
 
-    #[async_trait::async_trait]
     impl MessageHandler<TestMessage> for ParallelTestHandler {
+        type Notifier = crate::dispatcher::NoNotifier;
+
         fn tickers(&mut self) -> Vec<MessageTickerDef<TestMessage>> {
             self.tickers
                 .iter()
@@ -1771,7 +1749,7 @@ mod test {
 
         async fn cleanup(
             &mut self,
-            mut messages: BoxStream<'async_trait, TestMessage>,
+            mut messages: BoxStream<'_, TestMessage>,
             result: Result<(), SlateDBError>,
         ) -> Result<(), SlateDBError> {
             self.cleanup_called.write(result);
@@ -1817,7 +1795,7 @@ mod test {
         task_executor
             .add_handlers(
                 "parallel".to_string(),
-                vec![Box::new(handler1), Box::new(handler2)],
+                vec![handler1, handler2],
                 rx,
                 &Handle::current(),
             )
@@ -1869,7 +1847,7 @@ mod test {
         task_executor
             .add_handlers(
                 "parallel".to_string(),
-                vec![Box::new(handler1), Box::new(handler2)],
+                vec![handler1, handler2],
                 rx,
                 &Handle::current(),
             )
@@ -1925,7 +1903,7 @@ mod test {
         task_executor
             .add_handlers(
                 "parallel".to_string(),
-                vec![Box::new(handler1), Box::new(handler2)],
+                vec![handler1, handler2],
                 rx,
                 &Handle::current(),
             )
@@ -1983,7 +1961,7 @@ mod test {
         task_executor
             .add_handlers(
                 "parallel".to_string(),
-                vec![Box::new(handler1), Box::new(handler2)],
+                vec![handler1, handler2],
                 rx,
                 &Handle::current(),
             )
@@ -2039,7 +2017,7 @@ mod test {
         task_executor
             .add_handlers(
                 "parallel".to_string(),
-                vec![Box::new(handler1), Box::new(handler2)],
+                vec![handler1, handler2],
                 rx,
                 &Handle::current(),
             )
@@ -2096,7 +2074,7 @@ mod test {
         task_executor
             .add_handlers(
                 "parallel".to_string(),
-                vec![Box::new(handler1), Box::new(handler2)],
+                vec![handler1, handler2],
                 par_rx,
                 &Handle::current(),
             )
@@ -2104,7 +2082,7 @@ mod test {
         task_executor
             .add_handler(
                 "sequential".to_string(),
-                Box::new(seq_handler),
+                seq_handler,
                 seq_rx,
                 &Handle::current(),
             )
@@ -2152,7 +2130,6 @@ mod test {
         WatermarkAdvanced,
     }
 
-    #[async_trait::async_trait]
     impl super::Notifier<WatchMessage> for WatermarkNotifier {
         async fn notify(&mut self) -> WatchMessage {
             if self.rx.changed().await.is_err() {
@@ -2172,12 +2149,13 @@ mod test {
         blocked_seq: Option<u64>,
     }
 
-    #[async_trait::async_trait]
     impl MessageHandler<WatchMessage> for WatchHandler {
-        fn notifiers(&mut self) -> Vec<Box<dyn super::Notifier<WatchMessage>>> {
-            vec![Box::new(WatermarkNotifier {
+        type Notifier = WatermarkNotifier;
+
+        fn notifiers(&mut self) -> Vec<WatermarkNotifier> {
+            vec![WatermarkNotifier {
                 rx: self.watermark_rx.clone(),
-            })]
+            }]
         }
 
         async fn handle(&mut self, message: WatchMessage) -> Result<(), SlateDBError> {
@@ -2202,7 +2180,7 @@ mod test {
 
         async fn cleanup(
             &mut self,
-            _messages: BoxStream<'async_trait, WatchMessage>,
+            _messages: BoxStream<'_, WatchMessage>,
             result: Result<(), SlateDBError>,
         ) -> Result<(), SlateDBError> {
             self.cleanup_called.write(result);
@@ -2224,8 +2202,7 @@ mod test {
         };
 
         let cancellation_token = CancellationToken::new();
-        let mut dispatcher =
-            MessageDispatcher::new(Box::new(handler), rx, clock, cancellation_token.clone());
+        let mut dispatcher = MessageDispatcher::new(handler, rx, clock, cancellation_token.clone());
         let join = tokio::spawn(async move { dispatcher.run().await });
 
         // Send work that requires watermark >= 5.

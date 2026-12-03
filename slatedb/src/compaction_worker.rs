@@ -55,7 +55,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use fail_parallel::{fail_point, FailPointRegistry};
 use futures::stream::BoxStream;
 use log::{debug, error, info, warn};
@@ -79,7 +78,6 @@ use crate::merge_operator::MergeOperatorType;
 use crate::subcompaction::Subcompaction;
 use crate::tablestore::TableStore;
 use crate::utils::{format_bytes_si, IdGenerator};
-#[cfg(feature = "compaction_filters")]
 use crate::CompactionFilterSupplier;
 use slatedb_common::clock::SystemClock;
 use slatedb_common::metrics::MetricsRecorderHelper;
@@ -224,7 +222,7 @@ impl CompactionWorkerHandler {
     /// Builds the worker's [`CompactionWorkerHandler`] and the receiver that
     /// the handler reads completion messages from. Shared between the
     /// standalone `run()` path and the embedded-worker path in `Compactor::run`.
-    pub(crate) fn build_worker_handler(
+    pub(crate) fn build_worker_handler<F: CompactionFilterSupplier>(
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
         table_store: Arc<TableStore>,
@@ -236,9 +234,7 @@ impl CompactionWorkerHandler {
         system_clock: Arc<dyn SystemClock>,
         fp_registry: Arc<FailPointRegistry>,
         merge_operator: Option<MergeOperatorType>,
-        #[cfg(feature = "compaction_filters")] compaction_filter_supplier: Option<
-            Arc<dyn CompactionFilterSupplier>,
-        >,
+        compaction_filter_supplier: Option<Arc<F>>,
     ) -> (
         CompactionWorkerHandler,
         async_channel::Receiver<WorkerMessage>,
@@ -264,7 +260,6 @@ impl CompactionWorkerHandler {
                 worker_stats,
                 clock: system_clock.clone(),
                 merge_operator: merge_operator.clone(),
-                #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: compaction_filter_supplier.clone(),
             },
         ));
@@ -705,8 +700,9 @@ impl CompactionWorkerHandler {
     }
 }
 
-#[async_trait]
 impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
+    type Notifier = crate::dispatcher::NoNotifier;
+
     fn tickers(&mut self) -> Vec<MessageTickerDef<WorkerMessage>> {
         // RFC-0025: spread `.compactions` polls across workers so they don't
         // synchronize on the same read cadence. Each poll waits a random
@@ -756,7 +752,7 @@ impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
 
     async fn cleanup(
         &mut self,
-        _messages: BoxStream<'async_trait, WorkerMessage>,
+        _messages: BoxStream<'_, WorkerMessage>,
         _result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         // Stop accepting new work, then release any active claims so other
@@ -779,6 +775,7 @@ impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
 
 #[cfg(test)]
 mod tests {
+    use crate::compaction_filter::NoCompactionFilterSupplier;
     use std::time::Duration;
 
     use super::*;
@@ -1373,24 +1370,24 @@ mod tests {
             .unwrap();
         // Wire up the executor and handler.
         let (tx, rx) = async_channel::unbounded::<WorkerMessage>();
-        let executor: Arc<dyn CompactionExecutor + Send + Sync> = Arc::new(
-            TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
-                handle: Handle::current(),
-                options: options.clone(),
-                worker_tx: tx,
-                table_store: table_store.clone(),
-                rand: Arc::new(DbRand::new(100u64)),
-                stats: {
-                    let recorder = MetricsRecorderHelper::noop();
-                    Arc::new(CompactionStats::new(&recorder))
+        let executor: Arc<dyn CompactionExecutor + Send + Sync> =
+            Arc::new(TokioCompactionExecutor::<NoCompactionFilterSupplier>::new(
+                TokioCompactionExecutorOptions {
+                    handle: Handle::current(),
+                    options: options.clone(),
+                    worker_tx: tx,
+                    table_store: table_store.clone(),
+                    rand: Arc::new(DbRand::new(100u64)),
+                    stats: {
+                        let recorder = MetricsRecorderHelper::noop();
+                        Arc::new(CompactionStats::new(&recorder))
+                    },
+                    worker_stats: WorkerStats::noop(),
+                    clock: clock.clone(),
+                    merge_operator: None,
+                    compaction_filter_supplier: None,
                 },
-                worker_stats: WorkerStats::noop(),
-                clock: clock.clone(),
-                merge_operator: None,
-                #[cfg(feature = "compaction_filters")]
-                compaction_filter_supplier: None,
-            }),
-        );
+            ));
         let handler = CompactionWorkerHandler::new(
             "worker-plan-hb".to_string(),
             options.clone(),
@@ -1424,7 +1421,7 @@ mod tests {
         task_executor
             .add_handler(
                 COMPACTION_WORKER_TASK_NAME.to_string(),
-                Box::new(handler),
+                handler,
                 rx,
                 &Handle::current(),
             )

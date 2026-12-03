@@ -6,12 +6,12 @@
 
 use std::fmt::Debug;
 use std::fs::TryLockError;
+use std::future::Future;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
 
 use crate::file_handle_cache::{read_exact_at_offset, FileHandleCache};
-use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 
@@ -28,56 +28,61 @@ pub struct VfsEntry {
 ///
 /// A `Vfs` doesn't cache, evict, or know about object stores. It only moves
 /// bytes to and from local files.
-#[async_trait]
 pub trait Vfs: Debug + Send + Sync + 'static {
+    /// The writer type returned by [`Vfs::create`].
+    type Writer: VfsWriter;
+
     /// Creates `path` and any missing parent directories.
-    async fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+    fn create_dir_all(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Takes an exclusive lock on `path`, creating the file if it doesn't
     /// exist. The lock is held until the returned guard is dropped, and must
     /// be released if the process dies. Fails with
     /// [`io::ErrorKind::WouldBlock`] if someone else holds it. The file is left
     /// in place when the lock is released.
-    async fn lock(&self, path: &Path) -> io::Result<Box<dyn VfsLock>>;
+    fn lock(&self, path: &Path) -> impl Future<Output = io::Result<Box<dyn VfsLock>>> + Send;
 
     /// Lists the regular files directly in `dir`. Subdirectories and names
     /// that aren't valid UTF-8 are skipped.
-    async fn list(&self, dir: &Path) -> io::Result<Vec<VfsEntry>>;
+    fn list(&self, dir: &Path) -> impl Future<Output = io::Result<Vec<VfsEntry>>> + Send;
 
     /// Reads `range` from `path`. Fails with [`io::ErrorKind::UnexpectedEof`]
     /// if the file ends before `range.end`.
-    async fn read_range(&self, path: &Path, range: Range<u64>) -> io::Result<Bytes>;
+    fn read_range(
+        &self,
+        path: &Path,
+        range: Range<u64>,
+    ) -> impl Future<Output = io::Result<Bytes>> + Send;
 
     /// Reads all of `path`.
-    async fn read(&self, path: &Path) -> io::Result<Bytes>;
+    fn read(&self, path: &Path) -> impl Future<Output = io::Result<Bytes>> + Send;
 
     /// Creates a new file at `path` and returns a writer for it. Fails with
     /// [`io::ErrorKind::AlreadyExists`] if `path` exists.
-    async fn create(&self, path: &Path) -> io::Result<Box<dyn VfsWriter>>;
+    fn create(&self, path: &Path) -> impl Future<Output = io::Result<Self::Writer>> + Send;
 
     /// Renames `from` to `to`, atomically replacing `to` if it exists.
-    async fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Removes the file at `path`. Fails with [`io::ErrorKind::NotFound`] if it
     /// doesn't exist.
-    async fn remove(&self, path: &Path) -> io::Result<()>;
+    fn remove(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Prepares `path` for reads that are likely to come soon. Returns `false`
     /// if the VFS takes no more files to warm, so the caller can stop.
     /// Implementations that don't need a warmup return `Ok(false)`.
-    async fn warm(&self, path: &Path) -> io::Result<bool>;
+    fn warm(&self, path: &Path) -> impl Future<Output = io::Result<bool>> + Send;
 }
 
 /// Writes a file created by [`Vfs::create`], in order.
-#[async_trait]
 pub trait VfsWriter: Debug + Send {
     /// Appends `bytes` to the file.
-    async fn write(&mut self, bytes: Bytes) -> io::Result<()>;
+    fn write(&mut self, bytes: Bytes) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Flushes buffered writes and waits for pending writes to complete.
     /// Call this once, after the last write.
     /// This does not guarantee that the contents survive a machine crash.
-    async fn finish(&mut self) -> io::Result<()>;
+    fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 /// An exclusive lock taken by [`Vfs::lock`]. Dropping it releases the lock.
@@ -118,8 +123,9 @@ impl StdVfs {
     }
 }
 
-#[async_trait]
 impl Vfs for StdVfs {
+    type Writer = StdVfsWriter;
+
     async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         tokio::fs::create_dir_all(path).await
     }
@@ -186,13 +192,13 @@ impl Vfs for StdVfs {
         tokio::fs::read(path).await.map(Bytes::from)
     }
 
-    async fn create(&self, path: &Path) -> io::Result<Box<dyn VfsWriter>> {
+    async fn create(&self, path: &Path) -> io::Result<StdVfsWriter> {
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
             .await?;
-        Ok(Box::new(StdVfsWriter { file }))
+        Ok(StdVfsWriter { file })
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -252,12 +258,12 @@ struct StdVfsLock {
 
 impl VfsLock for StdVfsLock {}
 
+/// The writer of [`StdVfs`].
 #[derive(Debug)]
-struct StdVfsWriter {
+pub struct StdVfsWriter {
     file: tokio::fs::File,
 }
 
-#[async_trait]
 impl VfsWriter for StdVfsWriter {
     async fn write(&mut self, bytes: Bytes) -> io::Result<()> {
         self.file.write_all(&bytes).await

@@ -301,7 +301,6 @@ pub(crate) enum SlateDBError {
     #[error("iterator not initialized")]
     IteratorNotInitialized,
 
-    #[cfg(feature = "compaction_filters")]
     #[error("compaction filter error: {0}")]
     CompactionFilterError(Arc<crate::compaction_filter::CompactionFilterError>),
 
@@ -486,7 +485,6 @@ impl From<foyer::Error> for SlateDBError {
     }
 }
 
-#[cfg(feature = "compaction_filters")]
 impl From<crate::compaction_filter::CompactionFilterError> for SlateDBError {
     fn from(value: crate::compaction_filter::CompactionFilterError) -> Self {
         Self::CompactionFilterError(Arc::new(value))
@@ -833,7 +831,6 @@ impl From<SlateDBError> for Error {
 
             // Internal errors
             SlateDBError::CompactorExecutorFailed => Error::internal(msg),
-            #[cfg(feature = "compaction_filters")]
             SlateDBError::CompactionFilterError(_) => Error::internal(msg),
             SlateDBError::SeekKeyOutOfKeyRange { .. } => Error::internal(msg),
             SlateDBError::ReadChannelError(err) => Error::internal(msg).with_source(Box::new(err)),

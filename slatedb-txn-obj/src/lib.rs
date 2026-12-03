@@ -72,14 +72,15 @@
 )]
 
 pub mod object_store;
+use object_store::ObjectStoreSequencedStorageProtocol;
 
 use crate::TransactionalObjectError::CallbackError;
-use async_trait::async_trait;
 use bytes::Bytes;
 use log::warn;
 use slatedb_common::clock::SystemClock;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
 use slatedb_common::utils;
+use std::future::Future;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,8 +202,7 @@ pub type Invariant<T> =
 
 /// An in-memory datum that is backed by durable storage and can be
 /// transactionally updated.
-#[async_trait::async_trait]
-pub trait TransactionalObject<T: Clone, Id = MonotonicId> {
+pub trait TransactionalObject<T: Clone + 'static, Id = MonotonicId> {
     /// Returns the version ID of the in-memory view of the object
     fn id(&self) -> Id;
 
@@ -216,36 +216,42 @@ pub trait TransactionalObject<T: Clone, Id = MonotonicId> {
     /// Refreshes the in-memory view of the object with the latest version stored durably.
     /// This may result in a different in-memory view returned by `object` (and different id
     /// returned by `id`) if another process has successfully updated the object.
-    async fn refresh(&mut self) -> Result<&T, TransactionalObjectError>;
+    fn refresh(&mut self) -> impl Future<Output = Result<&T, TransactionalObjectError>> + Send;
 
     /// Transactionally update the object. Will succeed iff the version id in durable storage
     /// matches the version id of the provided `DirtyObject`. If the versions don't match
     /// then this fn returns `ObjectVersionExists`. If a sequenced store rejects the created version
     /// after a boundary check, this fn also returns `ObjectVersionExists`.
-    async fn update(&mut self, dirty: DirtyObject<T, Id>) -> Result<(), TransactionalObjectError>;
+    fn update(
+        &mut self,
+        dirty: DirtyObject<T, Id>,
+    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send;
 
     /// Transactionally update the object using the supplied mutator, if the mutator returns
     /// `Some`. This fn will indefinitely retry the mutation on a write conflict by refreshing
     /// and re-applying the mutation.
-    async fn maybe_apply_update<F, Err>(
+    fn maybe_apply_update<F, Err>(
         &mut self,
         mutator: F,
-    ) -> Result<(), TransactionalObjectError>
+    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send
     where
+        Self: Send,
         Err: std::error::Error + Send + Sync + 'static,
         F: Fn(&Self) -> Result<Option<DirtyObject<T, Id>>, Err> + Send + Sync,
     {
-        loop {
-            let Some(dirty) = mutator(self).map_err(|e| CallbackError(Box::new(e)))? else {
-                return Ok(());
-            };
-            match self.update(dirty).await {
-                Err(err) if err.is_sequenced_write_conflict() => {
-                    self.refresh().await?;
-                    continue;
+        async move {
+            loop {
+                let Some(dirty) = mutator(self).map_err(|e| CallbackError(Box::new(e)))? else {
+                    return Ok(());
+                };
+                match self.update(dirty).await {
+                    Err(err) if err.is_sequenced_write_conflict() => {
+                        self.refresh().await?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(()) => return Ok(()),
                 }
-                Err(e) => return Err(e),
-                Ok(()) => return Ok(()),
             }
         }
     }
@@ -259,13 +265,19 @@ pub trait TransactionalObject<T: Clone, Id = MonotonicId> {
 /// it is never reset. Before any update, and after every refresh, this type checks whether the
 /// epoch stored in the object is higher than the epoch stored in `init`. If it is, then the
 /// corresponding `update` or `refresh` fails with`Fenced`.
-pub struct FenceableTransactionalObject<T: Clone, Id = MonotonicId> {
-    delegate: SimpleTransactionalObject<T, Id>,
+pub struct FenceableTransactionalObject<
+    T: Clone,
+    Id = MonotonicId,
+    S = ObjectStoreSequencedStorageProtocol<T>,
+> {
+    delegate: SimpleTransactionalObject<T, Id, S>,
     local_epoch: u64,
     get_epoch: fn(&T) -> u64,
 }
 
-impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
+impl<T: Clone + Send + Sync + 'static, S: TransactionalStorageProtocol<T, MonotonicId>>
+    FenceableTransactionalObject<T, MonotonicId, S>
+{
     /// Initializes a fenceable object by claiming the next available epoch.
     ///
     /// This keeps retrying until it successfully claims an epoch. If another
@@ -290,7 +302,7 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
     /// - Propagates any other [`TransactionalObjectError`] from refresh/update
     ///   operations.
     pub async fn init(
-        mut delegate: SimpleTransactionalObject<T, MonotonicId>,
+        mut delegate: SimpleTransactionalObject<T, MonotonicId, S>,
         object_update_timeout: Duration,
         system_clock: Arc<dyn SystemClock>,
         get_epoch: fn(&T) -> u64,
@@ -363,7 +375,7 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
     /// - Propagates any other [`TransactionalObjectError`] from refresh/update
     ///   operations.
     pub async fn init_with_epoch(
-        mut delegate: SimpleTransactionalObject<T, MonotonicId>,
+        mut delegate: SimpleTransactionalObject<T, MonotonicId, S>,
         object_update_timeout: Duration,
         system_clock: Arc<dyn SystemClock>,
         epoch: u64,
@@ -425,9 +437,8 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
     }
 }
 
-#[async_trait::async_trait]
-impl<T: Clone + Send + Sync> TransactionalObject<T>
-    for FenceableTransactionalObject<T, MonotonicId>
+impl<T: Clone + Send + Sync + 'static, S: TransactionalStorageProtocol<T, MonotonicId>>
+    TransactionalObject<T> for FenceableTransactionalObject<T, MonotonicId, S>
 {
     fn id(&self) -> MonotonicId {
         self.delegate.id()
@@ -459,16 +470,30 @@ impl<T: Clone + Send + Sync> TransactionalObject<T>
 
 /// A basic transactional object that uses `TransactionalStorageProtocol` to provide transactional
 /// updates to an object.
-#[derive(Clone)]
-pub struct SimpleTransactionalObject<T, Id = MonotonicId> {
+pub struct SimpleTransactionalObject<
+    T,
+    Id = MonotonicId,
+    S = ObjectStoreSequencedStorageProtocol<T>,
+> {
     id: Id,
     object: T,
-    ops: Arc<dyn TransactionalStorageProtocol<T, Id>>,
+    ops: Arc<S>,
     /// Predicates evaluated against a dirty value before each `update`. Empty by default.
     invariants: Vec<Invariant<T>>,
 }
 
-impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
+impl<T: Clone, Id: Clone, S> Clone for SimpleTransactionalObject<T, Id, S> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            object: self.object.clone(),
+            ops: self.ops.clone(),
+            invariants: self.invariants.clone(),
+        }
+    }
+}
+
+impl<T: Clone, Id, S: TransactionalStorageProtocol<T, Id>> SimpleTransactionalObject<T, Id, S> {
     /// Register invariants that are checked against the dirty value before every `update`. The
     /// first failing invariant aborts the write with its error wrapped in `CallbackError`.
     pub fn with_invariants(mut self, invariants: Vec<Invariant<T>>) -> Self {
@@ -477,9 +502,9 @@ impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
     }
 
     pub async fn init(
-        store: Arc<dyn TransactionalStorageProtocol<T, Id>>,
+        store: Arc<S>,
         value: T,
-    ) -> Result<SimpleTransactionalObject<T, Id>, TransactionalObjectError> {
+    ) -> Result<SimpleTransactionalObject<T, Id, S>, TransactionalObjectError> {
         let id = store.write(None, &value).await?;
         Ok(SimpleTransactionalObject {
             id,
@@ -499,8 +524,8 @@ impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
     /// For a variant that treats a missing record as an error, use [`load`], which
     /// maps the absence of a record to `TransactionalObjectError::LatestRecordMissing`.
     pub async fn try_load(
-        store: Arc<dyn TransactionalStorageProtocol<T, Id>>,
-    ) -> Result<Option<SimpleTransactionalObject<T, Id>>, TransactionalObjectError> {
+        store: Arc<S>,
+    ) -> Result<Option<SimpleTransactionalObject<T, Id, S>>, TransactionalObjectError> {
         let Some((id, val)) = store.try_read_latest().await? else {
             return Ok(None);
         };
@@ -517,17 +542,19 @@ impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
     /// If no objects could be found, the error [`LatestRecordMissing`] is returned.
     #[allow(dead_code)]
     pub async fn load(
-        store: Arc<dyn TransactionalStorageProtocol<T, Id>>,
-    ) -> Result<SimpleTransactionalObject<T, Id>, TransactionalObjectError> {
+        store: Arc<S>,
+    ) -> Result<SimpleTransactionalObject<T, Id, S>, TransactionalObjectError> {
         Self::try_load(store)
             .await?
             .ok_or_else(|| TransactionalObjectError::LatestRecordMissing)
     }
 }
 
-#[async_trait::async_trait]
-impl<T: Clone + Send + Sync, Id: Clone + PartialEq + Send + Sync> TransactionalObject<T, Id>
-    for SimpleTransactionalObject<T, Id>
+impl<
+        T: Clone + Send + Sync + 'static,
+        Id: Clone + PartialEq + Send + Sync,
+        S: TransactionalStorageProtocol<T, Id>,
+    > TransactionalObject<T, Id> for SimpleTransactionalObject<T, Id, S>
 {
     fn id(&self) -> Id {
         self.id.clone()
@@ -570,21 +597,22 @@ impl<T: Clone + Send + Sync, Id: Clone + PartialEq + Send + Sync> TransactionalO
 /// storage. Reads return both the current value of the object and a version ID. Writes specify
 /// the expected latest version ID and fail if the current version ID in durable storage does not
 /// match.
-#[async_trait]
 pub trait TransactionalStorageProtocol<T, Id>: Send + Sync {
     /// Write the object given the expected current version ID. If the version ID is None then
     /// `write` expects that no object currently exists in durable storage. If the version condition
     /// fails then this fn returns `ObjectVersionExists`. Sequenced implementations also return
     /// `ObjectVersionExists` after creating an id that has been fenced by the durable boundary.
-    async fn write(
+    fn write(
         &self,
         current_id: Option<Id>,
         new_value: &T,
-    ) -> Result<Id, TransactionalObjectError>;
+    ) -> impl Future<Output = Result<Id, TransactionalObjectError>> + Send;
 
     /// Read the latest version of the object and return it along with its version ID. If no
     /// object is found, returns `Ok(None)`
-    async fn try_read_latest(&self) -> Result<Option<(Id, T)>, TransactionalObjectError>;
+    fn try_read_latest(
+        &self,
+    ) -> impl Future<Output = Result<Option<(Id, T)>, TransactionalObjectError>> + Send;
 }
 
 /// A durable inclusive high-watermark for a sequenced object namespace.
@@ -593,19 +621,24 @@ pub trait TransactionalStorageProtocol<T, Id>: Send + Sync {
 /// [`BoundaryObject::check`] after creating an object and treat
 /// [`TransactionalObjectError::ObjectVersionExists`] as a failed write if the just-created ID is
 /// at or below the current boundary.
-#[async_trait]
 pub trait BoundaryObject: Send + Sync {
     /// Verify that `id` is greater than the durable boundary.
     ///
     /// ## Errors
     /// - Returns `ObjectVersionExists` if `id` is at or below the durable boundary
-    async fn check(&self, id: MonotonicId) -> Result<(), TransactionalObjectError>;
+    fn check(
+        &self,
+        id: MonotonicId,
+    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send;
 
     /// Advance the boundary to at least `boundary`.
     ///
     /// Returns `Ok(())` only once the durable boundary is greater than or equal to `boundary`.
     /// Implementations should retry conditional update races until this is true.
-    async fn advance(&self, boundary: MonotonicId) -> Result<(), TransactionalObjectError>;
+    fn advance(
+        &self,
+        boundary: MonotonicId,
+    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send;
 }
 
 /// Extends TransactionalStorageProtocol<T, MonotonicId> by requiring that the protocol persist
@@ -620,19 +653,18 @@ pub trait BoundaryObject: Send + Sync {
 /// [`SequencedStorageProtocol::list`], do not filter against the durable boundary.
 /// [`SequencedStorageProtocol::try_read_latest_unchecked`] may return a process-local cached version
 /// after another process has deleted it from storage.
-#[async_trait]
-pub trait SequencedStorageProtocol<T: Send + Sync>:
-    TransactionalStorageProtocol<T, MonotonicId> + BoundaryObject
-{
+///
+/// Every implementation also implements [`TransactionalStorageProtocol`] through a blanket impl.
+pub trait SequencedStorageProtocol<T: Send + Sync>: BoundaryObject {
     /// Write a new version without checking it against the durable boundary.
     ///
     /// Implementations provide this storage primitive and should rely on the generic
     /// [`TransactionalStorageProtocol::write`] implementation for normal checked writes.
-    async fn write_unchecked(
+    fn write_unchecked(
         &self,
         current_id: Option<MonotonicId>,
         new_value: &T,
-    ) -> Result<MonotonicId, TransactionalObjectError>;
+    ) -> impl Future<Output = Result<MonotonicId, TransactionalObjectError>> + Send;
 
     /// Read the latest version without checking it against the durable boundary.
     ///
@@ -641,38 +673,43 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
     ///
     /// Implementations provide this storage primitive and should rely on the generic
     /// [`TransactionalStorageProtocol::try_read_latest`] implementation for normal checked reads.
-    async fn try_read_latest_unchecked(
+    fn try_read_latest_unchecked(
         &self,
-    ) -> Result<Option<(MonotonicId, T)>, TransactionalObjectError>;
+    ) -> impl Future<Output = Result<Option<(MonotonicId, T)>, TransactionalObjectError>> + Send;
 
     /// Read a specific object version by ID.
     ///
     /// Returns `Ok(None)` if that version does not exist. This method does not check the requested
     /// ID against the durable boundary, so callers may use it to inspect historical versions that
     /// are still physically present.
-    async fn try_read_unchecked(
+    fn try_read_unchecked(
         &self,
         id: MonotonicId,
-    ) -> Result<Option<T>, TransactionalObjectError>;
+    ) -> impl Future<Output = Result<Option<T>, TransactionalObjectError>> + Send;
 
     /// List stored object versions in ascending ID order over the supplied ID bounds.
     ///
     /// The returned metadata describes versions that are physically present in storage. This method
     /// does not filter results against the durable boundary.
-    async fn list(
+    fn list(
         &self,
         // use explicit from/to params here because RangeBounds is not object safe (so can't use
         // &dyn), and leaving the bound type as a type-parameter makes SequencedStorageProtocol not
         // object-safe
         from: Bound<MonotonicId>,
         to: Bound<MonotonicId>,
-    ) -> Result<Vec<IdentifiedObjectMetadata<MonotonicId>>, TransactionalObjectError>;
+    ) -> impl Future<
+        Output = Result<Vec<IdentifiedObjectMetadata<MonotonicId>>, TransactionalObjectError>,
+    > + Send;
 
     /// Delete a version without checking it against the durable boundary.
     ///
     /// Implementations provide this storage primitive and should rely on the generic [`delete`]
     /// implementation for normal checked deletes.
-    async fn delete_unchecked(&self, id: MonotonicId) -> Result<(), TransactionalObjectError>;
+    fn delete_unchecked(
+        &self,
+        id: MonotonicId,
+    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send;
 
     /// Deletes the object with the given id. This is only allowed if the id is at or
     /// below the durable boundary.
@@ -680,19 +717,26 @@ pub trait SequencedStorageProtocol<T: Send + Sync>:
     /// ## Errors
     /// - Returns `InvalidObjectState` if `id` is above the durable boundary
     /// - Propagates any errors from the boundary check and delete primitive
-    async fn delete(&self, id: MonotonicId) -> Result<(), TransactionalObjectError> {
-        match self.check(id).await {
-            Ok(()) => Err(TransactionalObjectError::InvalidObjectState),
-            Err(TransactionalObjectError::ObjectVersionExists) => {
-                // Object is behind the boundary, so it's safe to delete.
-                self.delete_unchecked(id).await
+    fn delete(
+        &self,
+        id: MonotonicId,
+    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            match self.check(id).await {
+                Ok(()) => Err(TransactionalObjectError::InvalidObjectState),
+                Err(TransactionalObjectError::ObjectVersionExists) => {
+                    // Object is behind the boundary, so it's safe to delete.
+                    self.delete_unchecked(id).await
+                }
+                e => e,
             }
-            e => e,
         }
     }
 }
 
-#[async_trait]
 impl<T, Store> TransactionalStorageProtocol<T, MonotonicId> for Store
 where
     T: Send + Sync,
@@ -795,9 +839,9 @@ mod tests {
         ))
     }
 
-    fn new_store_with_boundary(
-        boundary: Arc<dyn BoundaryObject>,
-    ) -> Arc<ObjectStoreSequencedStorageProtocol<TestVal>> {
+    fn new_store_with_boundary<B: BoundaryObject>(
+        boundary: Arc<B>,
+    ) -> Arc<ObjectStoreSequencedStorageProtocol<TestVal, B>> {
         let os = Arc::new(InMemory::new());
         Arc::new(ObjectStoreSequencedStorageProtocol::new_with_boundary(
             &Path::from("/root"),
@@ -859,7 +903,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl BoundaryObject for TestBoundary {
         async fn check(&self, id: MonotonicId) -> Result<(), TransactionalObjectError> {
             self.checks.fetch_add(1, Ordering::SeqCst);
@@ -892,7 +935,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl BoundaryObject for ScriptedReadLatestStore {
         async fn check(&self, id: MonotonicId) -> Result<(), TransactionalObjectError> {
             self.boundary.check(id).await
@@ -903,7 +945,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl SequencedStorageProtocol<TestVal> for ScriptedReadLatestStore {
         async fn write_unchecked(
             &self,
@@ -947,7 +988,7 @@ mod tests {
     async fn test_init_write_and_read_latest() {
         let store = new_store();
         let mut sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 1,
@@ -1031,7 +1072,7 @@ mod tests {
     #[tokio::test]
     async fn test_sequenced_storage_checks_boundary_after_successful_write() {
         let boundary = Arc::new(TestBoundary::new(0));
-        let store = new_store_with_boundary(Arc::clone(&boundary) as Arc<dyn BoundaryObject>);
+        let store = new_store_with_boundary(Arc::clone(&boundary));
 
         let id = store
             .write(
@@ -1058,7 +1099,7 @@ mod tests {
     #[tokio::test]
     async fn test_sequenced_storage_rejects_write_behind_boundary() {
         let boundary = Arc::new(TestBoundary::new(1));
-        let store = new_store_with_boundary(Arc::clone(&boundary) as Arc<dyn BoundaryObject>);
+        let store = new_store_with_boundary(Arc::clone(&boundary));
 
         let err = store
             .write(
@@ -1085,7 +1126,7 @@ mod tests {
     #[tokio::test]
     async fn test_sequenced_storage_allows_delete_at_or_below_boundary() {
         let boundary = Arc::new(TestBoundary::new(0));
-        let store = new_store_with_boundary(Arc::clone(&boundary) as Arc<dyn BoundaryObject>);
+        let store = new_store_with_boundary(Arc::clone(&boundary));
         let id = store
             .write(
                 None,
@@ -1111,7 +1152,7 @@ mod tests {
     #[tokio::test]
     async fn test_sequenced_storage_rejects_delete_above_boundary() {
         let boundary = Arc::new(TestBoundary::new(0));
-        let store = new_store_with_boundary(Arc::clone(&boundary) as Arc<dyn BoundaryObject>);
+        let store = new_store_with_boundary(Arc::clone(&boundary));
         let id = store
             .write(
                 None,
@@ -1148,8 +1189,7 @@ mod tests {
         })
         .await;
 
-        let ops: Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>> =
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>;
+        let ops = Arc::clone(&store);
         let object = store
             .try_read_unchecked(stale_base_id)
             .await
@@ -1187,7 +1227,7 @@ mod tests {
     #[tokio::test]
     async fn test_sequenced_storage_does_not_check_boundary_on_write_conflict() {
         let boundary = Arc::new(TestBoundary::new(0));
-        let store = new_store_with_boundary(Arc::clone(&boundary) as Arc<dyn BoundaryObject>);
+        let store = new_store_with_boundary(Arc::clone(&boundary));
         store
             .write(
                 None,
@@ -1227,8 +1267,7 @@ mod tests {
         })
         .await;
 
-        let ops: Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>> =
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>;
+        let ops = Arc::clone(&store);
         let object = store
             .try_read_unchecked(stale_base_id)
             .await
@@ -1261,7 +1300,7 @@ mod tests {
     async fn test_update_dirty_version_conflict() {
         let store = new_store();
         let mut a = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 10,
@@ -1275,7 +1314,7 @@ mod tests {
         let mut b: SimpleTransactionalObject<TestVal> = SimpleTransactionalObject {
             id: id_b,
             object: val_b,
-            ops: Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            ops: Arc::clone(&store),
             invariants: Vec::new(),
         };
 
@@ -1312,7 +1351,7 @@ mod tests {
     async fn test_update_dirty_id_mismatch_errors() {
         let store = new_store();
         let sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 1,
@@ -1340,7 +1379,7 @@ mod tests {
         let store = new_store();
         // initial record
         let sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 0,
@@ -1368,7 +1407,7 @@ mod tests {
         let sb = SimpleTransactionalObject {
             id: id_b,
             object: val_b,
-            ops: Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            ops: Arc::clone(&store),
             invariants: Vec::new(),
         };
         let mut fb = FenceableTransactionalObject::init(
@@ -1396,7 +1435,7 @@ mod tests {
     async fn test_fenceable_record_init_rejects_max_stored_epoch() {
         let store = new_store();
         let sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: u64::MAX,
                 payload: 0,
@@ -1426,7 +1465,7 @@ mod tests {
     async fn test_fenceable_record_init_with_epoch_sets_epoch() {
         let store = new_store();
         let sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 0,
@@ -1456,7 +1495,7 @@ mod tests {
     async fn test_fenceable_record_init_with_epoch_rejects_stale_epoch() {
         let store = new_store();
         let sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 3,
                 payload: 0,
@@ -1483,7 +1522,6 @@ mod tests {
     async fn test_fenceable_record_init_with_epoch_mismatch_performs_no_io() {
         struct NoIoStorage;
 
-        #[async_trait::async_trait]
         impl TransactionalStorageProtocol<TestVal, MonotonicId> for NoIoStorage {
             async fn write(
                 &self,
@@ -1550,7 +1588,7 @@ mod tests {
         let store = new_store();
         let calls = Arc::new(AtomicU64::new(0));
         let mut sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 1,
@@ -1577,7 +1615,7 @@ mod tests {
         let first_calls = Arc::new(AtomicU64::new(0));
         let second_calls = Arc::new(AtomicU64::new(0));
         let mut sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 1,

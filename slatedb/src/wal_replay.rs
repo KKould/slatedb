@@ -40,10 +40,10 @@ pub(crate) struct ReplayedMemtable {
     pub(crate) last_wal_id: u64,
 }
 
-pub(crate) struct WalReplayIterator {
+pub(crate) struct WalReplayIterator<I: WalIteratorTrait> {
     options: WalReplayOptions,
     table_store: Arc<TableStore>,
-    wal_iter: Box<dyn WalIteratorTrait>,
+    wal_iter: I,
     terminal_result: Option<Result<(), SlateDBError>>,
     /// The greatest WAL ID such that it and every WAL file before it in the replay
     /// range are fully applied to returned tables. Tables are tagged with this
@@ -55,8 +55,8 @@ pub(crate) struct WalReplayIterator {
     min_seq: u64,
 }
 
-impl WalReplayIterator {
-    #[cfg(test)]
+#[cfg(test)]
+impl WalReplayIterator<SlateDbWalIterator> {
     pub(crate) fn range(
         wal_id_range: Range<u64>,
         db_state: &ManifestCore,
@@ -71,11 +71,13 @@ impl WalReplayIterator {
             iterator_options,
             wal_store,
         )?;
-        Self::for_wal_iterator(Box::new(wal_iter), db_state, replay_options, table_store)
+        Self::for_wal_iterator(wal_iter, db_state, replay_options, table_store)
     }
+}
 
+impl<I: WalIteratorTrait> WalReplayIterator<I> {
     pub(crate) fn for_wal_iterator(
-        wal_iter: Box<dyn WalIteratorTrait>,
+        wal_iter: I,
         db_state: &ManifestCore,
         options: WalReplayOptions,
         table_store: Arc<TableStore>,
@@ -189,7 +191,9 @@ impl WalReplayIterator {
 
 #[cfg(test)]
 mod tests {
-    use super::{SlateDbWalIteratorOptions, WalReplayIterator, WalReplayOptions};
+    use super::{
+        SlateDbWalIterator, SlateDbWalIteratorOptions, WalReplayIterator, WalReplayOptions,
+    };
     use crate::block_cache_policy::BlockCachePolicy;
     use crate::bytes_range::BytesRange;
     use crate::format::sst::SsTableFormat;
@@ -202,7 +206,6 @@ mod tests {
     use crate::wal::slatedb::store::WalTableStore;
     use crate::wal::{WalError, WalIterator as WalIteratorTrait, WalRows};
     use crate::{error::SlateDBError, test_utils};
-    use async_trait::async_trait;
     use bytes::Bytes;
     use object_store::memory::InMemory;
     use object_store::path::Path;
@@ -218,14 +221,13 @@ mod tests {
         results: VecDeque<Result<Option<WalRows>, WalError>>,
     }
 
-    #[async_trait]
     impl WalIteratorTrait for ScriptedWalIterator {
         async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
             self.results.pop_front().unwrap_or(Ok(None))
         }
     }
 
-    impl WalReplayIterator {
+    impl WalReplayIterator<SlateDbWalIterator> {
         async fn all_wal_ids(
             db_state: &ManifestCore,
             options: WalReplayOptions,
@@ -270,7 +272,7 @@ mod tests {
             ]),
         };
         let mut replay_iter = WalReplayIterator::for_wal_iterator(
-            Box::new(wal_iter),
+            wal_iter,
             &ManifestCore::new(),
             WalReplayOptions {
                 max_memtable_bytes: usize::MAX,
@@ -310,7 +312,7 @@ mod tests {
             ]),
         };
         let mut replay_iter = WalReplayIterator::for_wal_iterator(
-            Box::new(wal_iter),
+            wal_iter,
             &ManifestCore::new(),
             WalReplayOptions::default(),
             Arc::clone(&table_store),
@@ -343,7 +345,7 @@ mod tests {
             ]),
         };
         let mut replay_iter = WalReplayIterator::for_wal_iterator(
-            Box::new(wal_iter),
+            wal_iter,
             &ManifestCore::new(),
             WalReplayOptions {
                 max_memtable_bytes,

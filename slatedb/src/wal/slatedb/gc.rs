@@ -1,8 +1,9 @@
 use crate::garbage_collector::stats::GcStats;
-use crate::garbage_collector::{retain_allowed_by_gc_filter, GcFilter, GC_DELETE_CONCURRENCY};
+use crate::garbage_collector::{
+    retain_allowed_by_gc_filter, GcFilter, NoGcFilter, GC_DELETE_CONCURRENCY,
+};
 use crate::wal::slatedb::store::{WalFileId, WalTableStore};
 use crate::wal::{WalError, WalFileRange, WalGc};
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use log::error;
@@ -37,16 +38,27 @@ impl WalGcMode {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct SlateDbWalGc {
+pub(crate) struct SlateDbWalGc<G: GcFilter = NoGcFilter> {
     wal_store: Arc<WalTableStore>,
     stats: Arc<GcStats>,
     mode: WalGcMode,
-    gc_filter: Option<Arc<dyn GcFilter>>,
+    gc_filter: Option<Arc<G>>,
     system_clock: Arc<dyn SystemClock>,
 }
 
-impl std::fmt::Debug for SlateDbWalGc {
+impl<G: GcFilter> Clone for SlateDbWalGc<G> {
+    fn clone(&self) -> Self {
+        Self {
+            wal_store: self.wal_store.clone(),
+            stats: self.stats.clone(),
+            mode: self.mode,
+            gc_filter: self.gc_filter.clone(),
+            system_clock: self.system_clock.clone(),
+        }
+    }
+}
+
+impl<G: GcFilter> std::fmt::Debug for SlateDbWalGc<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SlateDbWalGc")
             .field("mode", &self.mode)
@@ -54,12 +66,12 @@ impl std::fmt::Debug for SlateDbWalGc {
     }
 }
 
-impl SlateDbWalGc {
+impl<G: GcFilter> SlateDbWalGc<G> {
     pub(crate) fn new(
         wal_store: Arc<WalTableStore>,
         stats: Arc<GcStats>,
         mode: WalGcMode,
-        gc_filter: Option<Arc<dyn GcFilter>>,
+        gc_filter: Option<Arc<G>>,
         system_clock: Arc<dyn SystemClock>,
     ) -> Self {
         Self {
@@ -149,8 +161,7 @@ impl SlateDbWalGc {
     }
 }
 
-#[async_trait]
-impl WalGc for SlateDbWalGc {
+impl<G: GcFilter> WalGc for SlateDbWalGc<G> {
     async fn collect(
         &self,
         referenced_ranges: Vec<WalFileRange>,

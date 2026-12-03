@@ -4,14 +4,14 @@ use crate::iter::{RowEntryIterator, TrackedRowEntryIterator};
 use crate::types::RowEntry;
 
 /// Iterator that applies a compaction filter to entries during compaction.
-pub(crate) struct CompactionFilterIterator<T: RowEntryIterator> {
+pub(crate) struct CompactionFilterIterator<T: RowEntryIterator, F: CompactionFilter> {
     inner: T,
-    filter: Box<dyn CompactionFilter>,
+    filter: F,
 }
 
-impl<T: RowEntryIterator> CompactionFilterIterator<T> {
+impl<T: RowEntryIterator, F: CompactionFilter> CompactionFilterIterator<T, F> {
     /// Creates a new CompactionFilterIterator.
-    pub(crate) fn new(inner: T, filter: Box<dyn CompactionFilter>) -> Self {
+    pub(crate) fn new(inner: T, filter: F) -> Self {
         Self { inner, filter }
     }
 
@@ -40,7 +40,7 @@ impl<T: RowEntryIterator> CompactionFilterIterator<T> {
     }
 }
 
-impl<T: RowEntryIterator> RowEntryIterator for CompactionFilterIterator<T> {
+impl<T: RowEntryIterator, F: CompactionFilter> RowEntryIterator for CompactionFilterIterator<T, F> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         self.inner.init().await
     }
@@ -68,7 +68,9 @@ impl<T: RowEntryIterator> RowEntryIterator for CompactionFilterIterator<T> {
     }
 }
 
-impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for CompactionFilterIterator<T> {
+impl<T: TrackedRowEntryIterator, F: CompactionFilter> TrackedRowEntryIterator
+    for CompactionFilterIterator<T, F>
+{
     fn bytes_processed(&self) -> u64 {
         self.inner.bytes_processed()
     }
@@ -79,7 +81,6 @@ mod tests {
     use super::*;
     use crate::compaction_filter::CompactionFilterError;
     use crate::types::ValueDeletable;
-    use async_trait::async_trait;
     use bytes::Bytes;
     use std::collections::VecDeque;
 
@@ -111,7 +112,6 @@ mod tests {
 
     struct KeepAllFilter;
 
-    #[async_trait]
     impl CompactionFilter for KeepAllFilter {
         async fn filter(
             &mut self,
@@ -129,7 +129,6 @@ mod tests {
         prefix: Vec<u8>,
     }
 
-    #[async_trait]
     impl CompactionFilter for DropPrefixFilter {
         async fn filter(
             &mut self,
@@ -151,7 +150,6 @@ mod tests {
         suffix: Vec<u8>,
     }
 
-    #[async_trait]
     impl CompactionFilter for ModifyValueFilter {
         async fn filter(
             &mut self,
@@ -179,7 +177,6 @@ mod tests {
         prefix: Vec<u8>,
     }
 
-    #[async_trait]
     impl CompactionFilter for TombstoneFilter {
         async fn filter(
             &mut self,
@@ -245,7 +242,7 @@ mod tests {
             make_entry(b"key3", b"value3", 3),
         ];
         let mock_iter = MockIterator::new(entries.clone());
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(KeepAllFilter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, KeepAllFilter);
         iter.init().await.unwrap();
 
         let result1 = iter.next().await.unwrap();
@@ -273,7 +270,7 @@ mod tests {
         let filter = DropPrefixFilter {
             prefix: b"drop:".to_vec(),
         };
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(filter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, filter);
         iter.init().await.unwrap();
 
         // Should skip drop:key1 and return keep:key2
@@ -298,7 +295,7 @@ mod tests {
         let filter = ModifyValueFilter {
             suffix: b"_modified".to_vec(),
         };
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(filter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, filter);
         iter.init().await.unwrap();
 
         // Value should be modified
@@ -328,7 +325,7 @@ mod tests {
         let filter = TombstoneFilter {
             prefix: b"delete:".to_vec(),
         };
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(filter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, filter);
         iter.init().await.unwrap();
 
         // delete:key1 should be converted to tombstone
@@ -364,7 +361,7 @@ mod tests {
         let filter = TombstoneFilter {
             prefix: b"delete:".to_vec(),
         };
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(filter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, filter);
         iter.init().await.unwrap();
 
         // delete:key1 (value) should be converted to tombstone
@@ -395,7 +392,6 @@ mod tests {
             end_called: Arc<AtomicBool>,
         }
 
-        #[async_trait]
         impl CompactionFilter for TrackingFilter {
             async fn filter(
                 &mut self,
@@ -419,7 +415,7 @@ mod tests {
         let filter = TrackingFilter {
             end_called: end_called.clone(),
         };
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(filter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, filter);
         iter.init().await.unwrap();
 
         // Consume all entries
@@ -446,7 +442,7 @@ mod tests {
         let filter = TombstoneFilter {
             prefix: b"delete:".to_vec(),
         };
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(filter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, filter);
         iter.init().await.unwrap();
 
         // delete:key1 should be converted to tombstone with expire_ts cleared
@@ -474,7 +470,7 @@ mod tests {
         let filter = ModifyValueFilter {
             suffix: b"_modified".to_vec(),
         };
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(filter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, filter);
         iter.init().await.unwrap();
 
         let result = iter.next().await.unwrap().unwrap();
@@ -491,7 +487,6 @@ mod tests {
         /// A filter that fails on entries with keys starting with "fail:".
         struct FailingFilter;
 
-        #[async_trait]
         impl CompactionFilter for FailingFilter {
             async fn filter(
                 &mut self,
@@ -517,7 +512,7 @@ mod tests {
             make_entry(b"keep:key3", b"value3", 3),
         ];
         let mock_iter = MockIterator::new(entries.clone());
-        let mut iter = CompactionFilterIterator::new(mock_iter, Box::new(FailingFilter));
+        let mut iter = CompactionFilterIterator::new(mock_iter, FailingFilter);
         iter.init().await.unwrap();
 
         // First entry should succeed

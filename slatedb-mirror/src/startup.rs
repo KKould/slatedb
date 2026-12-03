@@ -30,7 +30,7 @@ pub(crate) struct Recovered {
 /// pairs with malformed metadata, a path that doesn't match the file name, a
 /// size that doesn't match the metadata, or an MD5 prefix that already maps to
 /// another parent. Files that aren't part of the layout are left alone.
-pub(crate) async fn recover(vfs: &dyn Vfs, root: &StdPath) -> Result<Recovered, MirrorError> {
+pub(crate) async fn recover<V: Vfs>(vfs: &V, root: &StdPath) -> Result<Recovered, MirrorError> {
     let mut files = vfs.list(root).await.map_err(local_error)?;
     // Sorted, so the same directory always resolves prefix conflicts the same
     // way.
@@ -120,8 +120,8 @@ pub(crate) async fn recover(vfs: &dyn Vfs, root: &StdPath) -> Result<Recovered, 
 /// ahead of their first reads, newest first. A VFS that keeps a bounded number
 /// of files open keeps the newest ones, which are the likeliest to be read
 /// soon. Stops once the VFS takes no more files.
-pub(crate) fn warm(
-    vfs: Arc<dyn Vfs>,
+pub(crate) fn warm<V: Vfs>(
+    vfs: Arc<V>,
     root: PathBuf,
     entries: &HashMap<Path, Arc<LocalObject>>,
 ) -> impl Future<Output = ()> + Send {

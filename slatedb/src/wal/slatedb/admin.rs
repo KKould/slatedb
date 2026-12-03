@@ -4,9 +4,8 @@ use crate::paths::PathResolver;
 use crate::tablestore::TableStoreKind;
 use crate::wal::slatedb::gc::{SlateDbWalGc, WalGcMode};
 use crate::wal::slatedb::store::{WalFileId, WalTableStore};
-use crate::wal::{WalAdmin, WalError, WalGc};
+use crate::wal::{WalAdmin, WalError};
 use crate::VersionedManifest;
-use async_trait::async_trait;
 use fail_parallel::{fail_point, FailPointRegistry};
 use futures::StreamExt;
 use object_store::path::Path;
@@ -31,6 +30,11 @@ impl SlateDbWalAdmin {
             object_store,
             fp_registry,
         }
+    }
+
+    /// Returns the object store that holds the WAL.
+    pub(crate) fn object_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.object_store
     }
 
     fn replay_range(manifest: &VersionedManifest) -> Result<(u64, u64), WalError> {
@@ -64,9 +68,10 @@ impl SlateDbWalAdmin {
     }
 }
 
-#[async_trait]
 impl WalAdmin for SlateDbWalAdmin {
-    fn garbage_collector(&self, path: &Path) -> Arc<dyn WalGc> {
+    type Gc = SlateDbWalGc;
+
+    fn garbage_collector(&self, path: &Path) -> Arc<SlateDbWalGc> {
         let wal_store = Arc::new(WalTableStore::new(
             self.object_store.clone(),
             SsTableFormat::default(),

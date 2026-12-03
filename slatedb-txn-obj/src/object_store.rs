@@ -2,7 +2,6 @@ use crate::TransactionalObjectError::CallbackError;
 use crate::{
     BoundaryObject, MonotonicId, ObjectCodec, SequencedStorageProtocol, TransactionalObjectError,
 };
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use log::{debug, error, warn};
@@ -30,12 +29,12 @@ const MAX_PROBES: usize = 4;
 /// - New versions must use the next consecutive id (`current_id + 1`).
 /// - We rely on `put_if_not_exists` to enforce CAS at the storage layer. If a file with
 ///   the same id already exists, the write fails with `ObjectVersionExists`.
-pub struct ObjectStoreSequencedStorageProtocol<T> {
+pub struct ObjectStoreSequencedStorageProtocol<T, B = ObjectStoreBoundaryObject> {
     object_store: Arc<dyn ObjectStore>,
     dir_path: Path,
     codec: Box<dyn ObjectCodec<T>>,
     file_suffix: &'static str,
-    boundary: Arc<dyn BoundaryObject>,
+    boundary: Arc<B>,
     latest: Mutex<Option<(MonotonicId, Bytes)>>,
 }
 
@@ -61,14 +60,16 @@ impl<T> ObjectStoreSequencedStorageProtocol<T> {
             boundary,
         )
     }
+}
 
+impl<T, B: BoundaryObject> ObjectStoreSequencedStorageProtocol<T, B> {
     pub fn new_with_boundary(
         root_path: &Path,
         object_store: Arc<dyn ObjectStore>,
         subdir: &str,
         file_suffix: &'static str,
         codec: Box<dyn ObjectCodec<T>>,
-        boundary: Arc<dyn BoundaryObject>,
+        boundary: Arc<B>,
     ) -> Self {
         Self {
             object_store,
@@ -292,7 +293,6 @@ impl ObjectStoreBoundaryObject {
     }
 }
 
-#[async_trait]
 impl BoundaryObject for ObjectStoreBoundaryObject {
     async fn check(&self, id: MonotonicId) -> Result<(), TransactionalObjectError> {
         // Check the cache first to avoid an object store call when the boundary is stable.
@@ -359,8 +359,9 @@ impl BoundaryObject for ObjectStoreBoundaryObject {
     }
 }
 
-#[async_trait]
-impl<T: Send + Sync> BoundaryObject for ObjectStoreSequencedStorageProtocol<T> {
+impl<T: Send + Sync, B: BoundaryObject> BoundaryObject
+    for ObjectStoreSequencedStorageProtocol<T, B>
+{
     async fn check(&self, id: MonotonicId) -> Result<(), TransactionalObjectError> {
         let result = self.boundary.check(id).await;
         if matches!(&result, Err(TransactionalObjectError::ObjectVersionExists)) {
@@ -376,8 +377,9 @@ impl<T: Send + Sync> BoundaryObject for ObjectStoreSequencedStorageProtocol<T> {
     }
 }
 
-#[async_trait]
-impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorageProtocol<T> {
+impl<T: Send + Sync, B: BoundaryObject> SequencedStorageProtocol<T>
+    for ObjectStoreSequencedStorageProtocol<T, B>
+{
     async fn write_unchecked(
         &self,
         current_id: Option<MonotonicId>,
@@ -1049,7 +1051,7 @@ mod tests {
     async fn test_list_ranges_sorted() {
         let store = new_store();
         let mut sr = SimpleTransactionalObject::<TestVal>::init(
-            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            Arc::clone(&store),
             TestVal {
                 epoch: 0,
                 payload: 1,

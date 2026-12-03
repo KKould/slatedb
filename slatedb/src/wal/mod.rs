@@ -1,11 +1,11 @@
 use crate::error::SlateDBError;
 use crate::manifest::store::FenceableManifest;
 use crate::{CloseReason, ErrorKind, RowEntry, VersionedManifest};
-use async_trait::async_trait;
 use futures::future::BoxFuture;
 use object_store::path::Path;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::future::Future;
 use std::ops::{Bound, Range, RangeFrom};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +15,7 @@ pub(crate) mod slatedb;
 pub(crate) mod test_utils;
 pub(crate) mod wal_disabled;
 
+pub use crate::wal::slatedb::iterator::SlateDbWalIterator;
 pub use crate::wal::slatedb::reader::{
     SlateDbWalReader, SlateDbWalReaderBuilder, SlateDbWalReaderOptions,
 };
@@ -124,12 +125,12 @@ impl WriterManifest {
 }
 
 /// The result returned by [`WriterInit::fence_and_init`]
-pub struct WriterInitResult {
+pub struct WriterInitResult<I: WalIterator, W: WalWriter> {
     /// An iterator that returns writes that must be replayed before starting SlateDB to recover
     /// data from the WAL.
-    pub replay_iterator: Box<dyn WalIterator>,
+    pub replay_iterator: I,
     /// The WAL writer that will be used to append new writes to the WAL
-    pub wal_writer: Box<dyn WalWriter>,
+    pub wal_writer: W,
 }
 
 /// API for fencing and initializing a new WAL writer for use by [`crate::db::Db`]. SlateDB requires
@@ -153,14 +154,18 @@ pub struct WriterInitResult {
 /// (3) Resolving the end of the WAL and constructing a [`WalReplayIterator`] that returns all
 ///     rows in WAL files between [`WriterManifest::replay_after_wal_id`] (exclusive) and the
 ///     current end of the WAL.
-#[async_trait]
 pub trait WriterInit: Send + Sync + 'static {
+    /// The iterator type that replays the WAL.
+    type Iterator: WalIterator;
+    /// The writer type that appends to the WAL.
+    type Writer: WalWriter;
+
     /// Fences the WAL and returns a [`WriterInitResult`] with a [`WalWriter`] and
     /// [`WalReplayIterator`] used to recover writes that have not yet been flushed to the tree.
-    async fn fence_and_init(
+    fn fence_and_init(
         &self,
         manifest: &mut WriterManifest,
-    ) -> Result<WriterInitResult, WalError>;
+    ) -> impl Future<Output = Result<WriterInitResult<Self::Iterator, Self::Writer>, WalError>> + Send;
 }
 
 /// Describes the current status of the WAL
@@ -195,7 +200,6 @@ pub enum WalEvent {
 pub type WalStatusListener = Arc<dyn Fn(WalEvent) + Send + Sync + 'static>;
 
 /// An observer that can read the current [`WalStatus`] and subscribe to event callbacks.
-#[async_trait]
 pub trait WalObserver: Send + Sync + 'static {
     /// Returns the current [`WalStatus`].
     fn status(&self) -> Result<WalStatus, WalStatus>;
@@ -227,10 +231,12 @@ pub struct WalFlushResult {
 /// - The writes in a given write batch must be written to WAL files atomically. That is, a
 ///   [`WalIterator`] should either observe all the writes with a given sequence number or none
 ///   of them.
-#[async_trait]
 pub trait WalWriter: Send {
     /// Append a write batch to the WAL.
-    async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError>;
+    fn append(
+        &mut self,
+        write_batch: &[RowEntry],
+    ) -> impl Future<Output = Result<(), WalError>> + Send;
 
     /// Triggers a flush of all appended write batches to durable storage. Returns the ID of
     /// the last WAL file that the flush includes. This method does not wait for the upload.
@@ -243,7 +249,7 @@ pub trait WalWriter: Send {
     /// - After the upload, [`WalObserver::status`] shows this ID or a higher ID as the last
     ///   flushed WAL file. If the upload fails, the WAL closes with an error.
     /// - Each WAL file that a flush uploads contains at least one row.
-    async fn flush(&mut self) -> Result<WalFlushResult, WalError>;
+    fn flush(&mut self) -> impl Future<Output = Result<WalFlushResult, WalError>> + Send;
 
     /// Requests a flush of all appended write batches to durable storage without a WAL file ID.
     /// This method does not wait for the upload.
@@ -254,8 +260,11 @@ pub trait WalWriter: Send {
     ///
     /// The returned future completes when all rows appended before the call are durable, or
     /// returns the flush error.
-    async fn request_flush(&mut self) -> Result<FlushResultFuture, WalError> {
-        Ok(self.flush().await?.completion)
+    fn request_flush(&mut self) -> impl Future<Output = Result<FlushResultFuture, WalError>> + Send
+    where
+        Self: Send,
+    {
+        async move { Ok(self.flush().await?.completion) }
     }
 
     /// Returns true if the WAL implementation wants to request that the current in-memory
@@ -280,7 +289,7 @@ pub trait WalWriter: Send {
     fn status(&self) -> Result<WalStatus, WalStatus>;
 
     /// Close the `WalWriter` and release resources
-    async fn close(&mut self) -> Result<(), WalError>;
+    fn close(&mut self) -> impl Future<Output = Result<(), WalError>> + Send;
 }
 
 /// Rows returned by [`WalIterator`]
@@ -296,7 +305,6 @@ pub struct WalRows {
 }
 
 /// An iterator over rows in some range of the WAL
-#[async_trait]
 pub trait WalIterator: Send + 'static {
     /// Returns the next set of rows. Rows must be returned in sequence and WAL File order.
     /// Returns None when iterator's range is exhausted. Iterators created using an unbounded
@@ -304,47 +312,53 @@ pub trait WalIterator: Send + 'static {
     /// return `None`.
     /// Returns [`WalError::WalTruncated`] if the iterator observes that the WAL was truncated
     /// while iterating.
-    async fn next(&mut self) -> Result<Option<WalRows>, WalError>;
+    fn next(&mut self) -> impl Future<Output = Result<Option<WalRows>, WalError>> + Send;
 }
 
 /// API for reading from the WAL. Used by the Reader/
-#[async_trait]
 pub trait WalReader: Send + Sync + 'static {
+    /// The iterator type returned by [`WalReader::iterator`].
+    type Iterator: WalIterator;
+
     /// Returns an iterator over the specified range of WAL File IDs. The start of the range must
     /// not be `Unbounded`. If the end of the range is `Unbounded` then the returned iterator
     /// continues returning writes as new writes are appended to the WAL. Otherwise, it returns
     /// `None` upon reaching the end of the range.
-    async fn iterator(
+    fn iterator(
         &self,
         wal_file_id_range: WalFileRange,
-    ) -> Result<Box<dyn WalIterator>, WalError>;
+    ) -> impl Future<Output = Result<Self::Iterator, WalError>> + Send;
 
     /// Returns the ID of the last WAL file currently present after `replay_after_wal_id`, or
     /// `replay_after_wal_id` if no later WAL file is present. Implementations may use
     /// `replay_after_wal_id` as a known lower bound when locating the end of the WAL.
-    async fn last_wal_file_id(&self, replay_after_wal_id: u64) -> Result<u64, WalError>;
+    fn last_wal_file_id(
+        &self,
+        replay_after_wal_id: u64,
+    ) -> impl Future<Output = Result<u64, WalError>> + Send;
 }
 
 /// Trait that defines the contract between SlateDB's garbage collector and a custom WAL
 /// implementation. SlateDB tracks the set of currently referenced WAL ranges in its manifest.
 /// When the Garbage Collector runs, it computes this set and calls [`WalGc::collect`] so that
 /// the implementation can clean up any un-referenced WAL storage.
-#[async_trait]
 pub trait WalGc: Send + Sync + 'static {
     /// Hook for garbage collecting the WAL. Takes a list of ranges of WAL Files that are currently
     /// referenced by some active Manifest. The implementation may delete any WAL File that is not
     /// included in the ranges in this list.
-    async fn collect(
+    fn collect(
         &self,
         referenced_ranges: Vec<WalFileRange>,
         min_age: Duration,
         dry_run: bool,
-    ) -> Result<(), WalError>;
+    ) -> impl Future<Output = Result<(), WalError>> + Send;
 }
 
 /// Administrative operations for a WAL implementation.
-#[async_trait]
 pub trait WalAdmin: Send + Sync + 'static {
+    /// The garbage collector type returned by [`WalAdmin::garbage_collector`].
+    type Gc: WalGc;
+
     /// Creates a garbage collector scoped to the WAL at `path`.
     ///
     /// ## Arguments
@@ -352,20 +366,24 @@ pub trait WalAdmin: Send + Sync + 'static {
     ///
     /// ## Returns
     /// A garbage collector that can remove unreferenced WAL files at `path`.
-    fn garbage_collector(&self, path: &Path) -> Arc<dyn WalGc>;
+    fn garbage_collector(&self, path: &Path) -> Arc<Self::Gc>;
 
     /// Deletes the WAL at `path`.
     ///
     /// ## Arguments
     /// - `path`: The database path whose WAL should be deleted.
     /// - `dry_run`: If set to true, the implementation should just return the list of resources
-    ///              that would be deleted without actually deleting anything.
+    ///   that would be deleted without actually deleting anything.
     ///
     /// ## Returns
     /// `Ok(resources)` after the WAL has been deleted, or a [`WalError`] if deletion fails, where
     /// `resources` is a list of descriptions of resources that were deleted by this fn. This
     /// list is used to display the output of deleting the WAL (e.g. in logs or tool output)
-    async fn delete_wal(&self, path: &Path, dry_run: bool) -> Result<Vec<String>, WalError>;
+    fn delete_wal(
+        &self,
+        path: &Path,
+        dry_run: bool,
+    ) -> impl Future<Output = Result<Vec<String>, WalError>> + Send;
 
     /// Given a path and WAL ID range, returns true if the WAL at that path is empty within the
     /// specified range. A WAL is empty if it holds no records.
@@ -378,12 +396,12 @@ pub trait WalAdmin: Send + Sync + 'static {
     /// ## Returns
     /// `Ok(true)` if the referenced WAL contains no records, `Ok(false)` if it contains records,
     /// or a [`WalError`] if the WAL could not be inspected.
-    async fn is_empty(
+    fn is_empty(
         &self,
         path: &Path,
         replay_after_wal_id: u64,
         wal_id_last_seen: u64,
-    ) -> Result<bool, WalError>;
+    ) -> impl Future<Output = Result<bool, WalError>> + Send;
 
     /// Given a source path and manifest, copy the referenced WAL to a destination path and return
     /// a replay range. This call must be idempotent (TODO: clarify)
@@ -396,12 +414,345 @@ pub trait WalAdmin: Send + Sync + 'static {
     /// ## Returns
     /// A (u64, u64) pair. The first item will be used as the replay start point (exclusive). The
     /// second item should be the id of the last WAL file id in the copied WAL.
+    fn clone_wal(
+        &self,
+        from_path: &Path,
+        from_manifest: VersionedManifest,
+        to_path: &Path,
+    ) -> impl Future<Output = Result<(u64, u64), WalError>> + Send;
+}
+
+impl<R: WalReader> WalReader for Arc<R> {
+    type Iterator = R::Iterator;
+
+    async fn iterator(&self, wal_file_id_range: WalFileRange) -> Result<R::Iterator, WalError> {
+        self.as_ref().iterator(wal_file_id_range).await
+    }
+
+    async fn last_wal_file_id(&self, replay_after_wal_id: u64) -> Result<u64, WalError> {
+        self.as_ref().last_wal_file_id(replay_after_wal_id).await
+    }
+}
+
+impl<G: WalGc> WalGc for Arc<G> {
+    async fn collect(
+        &self,
+        referenced_ranges: Vec<WalFileRange>,
+        min_age: Duration,
+        dry_run: bool,
+    ) -> Result<(), WalError> {
+        self.as_ref()
+            .collect(referenced_ranges, min_age, dry_run)
+            .await
+    }
+}
+
+impl<A: WalAdmin> WalAdmin for Arc<A> {
+    type Gc = A::Gc;
+
+    fn garbage_collector(&self, path: &Path) -> Arc<A::Gc> {
+        self.as_ref().garbage_collector(path)
+    }
+
+    async fn delete_wal(&self, path: &Path, dry_run: bool) -> Result<Vec<String>, WalError> {
+        self.as_ref().delete_wal(path, dry_run).await
+    }
+
+    async fn is_empty(
+        &self,
+        path: &Path,
+        replay_after_wal_id: u64,
+        wal_id_last_seen: u64,
+    ) -> Result<bool, WalError> {
+        self.as_ref()
+            .is_empty(path, replay_after_wal_id, wal_id_last_seen)
+            .await
+    }
+
     async fn clone_wal(
         &self,
         from_path: &Path,
         from_manifest: VersionedManifest,
         to_path: &Path,
-    ) -> Result<(u64, u64), WalError>;
+    ) -> Result<(u64, u64), WalError> {
+        self.as_ref()
+            .clone_wal(from_path, from_manifest, to_path)
+            .await
+    }
+}
+
+/// A placeholder WAL type for builders that use SlateDB's default WAL. It has no values.
+///
+/// Builders use it as the default type of a custom WAL component. Code never calls its methods.
+#[derive(Debug)]
+pub enum NoCustomWal {}
+
+impl WriterInit for NoCustomWal {
+    type Iterator = NoCustomWal;
+    type Writer = NoCustomWal;
+
+    async fn fence_and_init(
+        &self,
+        _manifest: &mut WriterManifest,
+    ) -> Result<WriterInitResult<NoCustomWal, NoCustomWal>, WalError> {
+        match *self {}
+    }
+}
+
+impl WalWriter for NoCustomWal {
+    async fn append(&mut self, _write_batch: &[RowEntry]) -> Result<(), WalError> {
+        match *self {}
+    }
+
+    async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
+        match *self {}
+    }
+
+    fn observer(&self) -> Box<dyn WalObserver> {
+        match *self {}
+    }
+
+    fn status(&self) -> Result<WalStatus, WalStatus> {
+        match *self {}
+    }
+
+    async fn close(&mut self) -> Result<(), WalError> {
+        match *self {}
+    }
+}
+
+impl WalIterator for NoCustomWal {
+    async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
+        match *self {}
+    }
+}
+
+impl WalReader for NoCustomWal {
+    type Iterator = NoCustomWal;
+
+    async fn iterator(&self, _wal_file_id_range: WalFileRange) -> Result<NoCustomWal, WalError> {
+        match *self {}
+    }
+
+    async fn last_wal_file_id(&self, _replay_after_wal_id: u64) -> Result<u64, WalError> {
+        match *self {}
+    }
+}
+
+impl WalGc for NoCustomWal {
+    async fn collect(
+        &self,
+        _referenced_ranges: Vec<WalFileRange>,
+        _min_age: Duration,
+        _dry_run: bool,
+    ) -> Result<(), WalError> {
+        match *self {}
+    }
+}
+
+impl WalAdmin for NoCustomWal {
+    type Gc = NoCustomWal;
+
+    fn garbage_collector(&self, _path: &Path) -> Arc<NoCustomWal> {
+        match *self {}
+    }
+
+    async fn delete_wal(&self, _path: &Path, _dry_run: bool) -> Result<Vec<String>, WalError> {
+        match *self {}
+    }
+
+    async fn is_empty(
+        &self,
+        _path: &Path,
+        _replay_after_wal_id: u64,
+        _wal_id_last_seen: u64,
+    ) -> Result<bool, WalError> {
+        match *self {}
+    }
+
+    async fn clone_wal(
+        &self,
+        _from_path: &Path,
+        _from_manifest: VersionedManifest,
+        _to_path: &Path,
+    ) -> Result<(u64, u64), WalError> {
+        match *self {}
+    }
+}
+
+/// A WAL component that is either SlateDB's default implementation or a custom one. Each call
+/// matches on the variant, so both sides use static dispatch.
+#[derive(Clone)]
+pub(crate) enum EitherWal<D, C> {
+    Default(D),
+    Custom(C),
+}
+
+impl<D: WriterInit, C: WriterInit> WriterInit for EitherWal<D, C> {
+    type Iterator = EitherWal<D::Iterator, C::Iterator>;
+    type Writer = EitherWal<D::Writer, C::Writer>;
+
+    async fn fence_and_init(
+        &self,
+        manifest: &mut WriterManifest,
+    ) -> Result<WriterInitResult<Self::Iterator, Self::Writer>, WalError> {
+        match self {
+            Self::Default(init) => {
+                let result = init.fence_and_init(manifest).await?;
+                Ok(WriterInitResult {
+                    replay_iterator: EitherWal::Default(result.replay_iterator),
+                    wal_writer: EitherWal::Default(result.wal_writer),
+                })
+            }
+            Self::Custom(init) => {
+                let result = init.fence_and_init(manifest).await?;
+                Ok(WriterInitResult {
+                    replay_iterator: EitherWal::Custom(result.replay_iterator),
+                    wal_writer: EitherWal::Custom(result.wal_writer),
+                })
+            }
+        }
+    }
+}
+
+impl<D: WalAdmin, C: WalAdmin> WalAdmin for EitherWal<D, C> {
+    type Gc = EitherWal<Arc<D::Gc>, Arc<C::Gc>>;
+
+    fn garbage_collector(&self, path: &Path) -> Arc<Self::Gc> {
+        Arc::new(match self {
+            Self::Default(a) => EitherWal::Default(a.garbage_collector(path)),
+            Self::Custom(a) => EitherWal::Custom(a.garbage_collector(path)),
+        })
+    }
+
+    async fn delete_wal(&self, path: &Path, dry_run: bool) -> Result<Vec<String>, WalError> {
+        match self {
+            Self::Default(a) => a.delete_wal(path, dry_run).await,
+            Self::Custom(a) => a.delete_wal(path, dry_run).await,
+        }
+    }
+
+    async fn is_empty(
+        &self,
+        path: &Path,
+        replay_after_wal_id: u64,
+        wal_id_last_seen: u64,
+    ) -> Result<bool, WalError> {
+        match self {
+            Self::Default(a) => {
+                a.is_empty(path, replay_after_wal_id, wal_id_last_seen)
+                    .await
+            }
+            Self::Custom(a) => {
+                a.is_empty(path, replay_after_wal_id, wal_id_last_seen)
+                    .await
+            }
+        }
+    }
+
+    async fn clone_wal(
+        &self,
+        from_path: &Path,
+        from_manifest: VersionedManifest,
+        to_path: &Path,
+    ) -> Result<(u64, u64), WalError> {
+        match self {
+            Self::Default(a) => a.clone_wal(from_path, from_manifest, to_path).await,
+            Self::Custom(a) => a.clone_wal(from_path, from_manifest, to_path).await,
+        }
+    }
+}
+
+impl<D: WalWriter, C: WalWriter> WalWriter for EitherWal<D, C> {
+    async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError> {
+        match self {
+            Self::Default(w) => w.append(write_batch).await,
+            Self::Custom(w) => w.append(write_batch).await,
+        }
+    }
+
+    async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
+        match self {
+            Self::Default(w) => w.flush().await,
+            Self::Custom(w) => w.flush().await,
+        }
+    }
+
+    async fn request_flush(&mut self) -> Result<FlushResultFuture, WalError> {
+        match self {
+            Self::Default(w) => w.request_flush().await,
+            Self::Custom(w) => w.request_flush().await,
+        }
+    }
+
+    fn should_flush_memtable(&self, replay_after_wal_id: u64) -> bool {
+        match self {
+            Self::Default(w) => w.should_flush_memtable(replay_after_wal_id),
+            Self::Custom(w) => w.should_flush_memtable(replay_after_wal_id),
+        }
+    }
+
+    fn observer(&self) -> Box<dyn WalObserver> {
+        match self {
+            Self::Default(w) => w.observer(),
+            Self::Custom(w) => w.observer(),
+        }
+    }
+
+    fn status(&self) -> Result<WalStatus, WalStatus> {
+        match self {
+            Self::Default(w) => w.status(),
+            Self::Custom(w) => w.status(),
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), WalError> {
+        match self {
+            Self::Default(w) => w.close().await,
+            Self::Custom(w) => w.close().await,
+        }
+    }
+}
+
+impl<D: WalIterator, C: WalIterator> WalIterator for EitherWal<D, C> {
+    async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
+        match self {
+            Self::Default(i) => i.next().await,
+            Self::Custom(i) => i.next().await,
+        }
+    }
+}
+
+impl<D: WalReader, C: WalReader> WalReader for EitherWal<D, C> {
+    type Iterator = EitherWal<D::Iterator, C::Iterator>;
+
+    async fn iterator(&self, wal_file_id_range: WalFileRange) -> Result<Self::Iterator, WalError> {
+        match self {
+            Self::Default(r) => Ok(EitherWal::Default(r.iterator(wal_file_id_range).await?)),
+            Self::Custom(r) => Ok(EitherWal::Custom(r.iterator(wal_file_id_range).await?)),
+        }
+    }
+
+    async fn last_wal_file_id(&self, replay_after_wal_id: u64) -> Result<u64, WalError> {
+        match self {
+            Self::Default(r) => r.last_wal_file_id(replay_after_wal_id).await,
+            Self::Custom(r) => r.last_wal_file_id(replay_after_wal_id).await,
+        }
+    }
+}
+
+impl<D: WalGc, C: WalGc> WalGc for EitherWal<D, C> {
+    async fn collect(
+        &self,
+        referenced_ranges: Vec<WalFileRange>,
+        min_age: Duration,
+        dry_run: bool,
+    ) -> Result<(), WalError> {
+        match self {
+            Self::Default(g) => g.collect(referenced_ranges, min_age, dry_run).await,
+            Self::Custom(g) => g.collect(referenced_ranges, min_age, dry_run).await,
+        }
+    }
 }
 
 impl From<WalStatus> for WalError {

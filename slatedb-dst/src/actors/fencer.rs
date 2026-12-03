@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use log::info;
 use slatedb::{CloseReason, Db, Error, ErrorKind};
 use tracing::instrument;
@@ -25,7 +24,6 @@ impl<A> SuppressFenced<A> {
     }
 }
 
-#[async_trait]
 impl<A> Actor for SuppressFenced<A>
 where
     A: Actor,
@@ -69,7 +67,6 @@ impl DbFencerActor {
     }
 }
 
-#[async_trait]
 impl Actor for DbFencerActor {
     #[instrument(level = "debug", skip_all, fields(name = %ctx.name()))]
     async fn run(&mut self, ctx: &ActorCtx) -> Result<(), Error> {

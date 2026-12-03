@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use crate::error::MIRROR_STORE_NAME;
 use crate::inner::{local_error, Inner, TempFile};
 use crate::layout::{LocalName, LocalObject};
+use slatedb_common::vfs::{Vfs, VfsWriter};
 
 pub(crate) struct Downloads {
     flights: SingleFlight<Path, Arc<LocalObject>>,
@@ -31,7 +32,7 @@ impl Downloads {
     }
 }
 
-impl Inner {
+impl<V: Vfs> Inner<V> {
     /// Downloads `path` and installs it, replacing any local copy. The caller
     /// must hold a download ticket for `path`.
     pub(crate) async fn download(&self, path: &Path) -> object_store::Result<Arc<LocalObject>> {
@@ -88,7 +89,7 @@ impl Inner {
     /// Streams `chunks` into `temp` and syncs it. Returns the byte count.
     async fn write_stream(
         &self,
-        temp: &TempFile,
+        temp: &TempFile<V>,
         mut chunks: futures::stream::BoxStream<'static, object_store::Result<bytes::Bytes>>,
     ) -> object_store::Result<u64> {
         let mut writer = self.vfs.create(&temp.path).await.map_err(local_error)?;

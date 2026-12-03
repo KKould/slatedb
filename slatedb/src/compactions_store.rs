@@ -13,9 +13,9 @@ use slatedb_common::clock::SystemClock;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
 use slatedb_txn_obj::object_store::ObjectStoreSequencedStorageProtocol;
 use slatedb_txn_obj::{
-    DirtyObject, FenceableTransactionalObject, MonotonicId, SequencedStorageProtocol,
-    SimpleTransactionalObject, TransactionalObject, TransactionalObjectError,
-    TransactionalStorageProtocol,
+    BoundaryObject, DirtyObject, FenceableTransactionalObject, MonotonicId,
+    SequencedStorageProtocol, SimpleTransactionalObject, TransactionalObject,
+    TransactionalObjectError, TransactionalStorageProtocol,
 };
 use std::ops::RangeBounds;
 use std::sync::Arc;
@@ -40,8 +40,7 @@ impl StoredCompactions {
         compactions: Compactions,
     ) -> Result<Self, SlateDBError> {
         let inner = SimpleTransactionalObject::<Compactions>::init(
-            Arc::clone(&store.inner)
-                as Arc<dyn TransactionalStorageProtocol<Compactions, MonotonicId>>,
+            Arc::clone(&store.inner),
             compactions.clone(),
         )
         .await?;
@@ -64,9 +63,7 @@ impl StoredCompactions {
         store: Arc<CompactionsStore>,
     ) -> Result<Option<Self>, SlateDBError> {
         let Some(inner) =
-            SimpleTransactionalObject::<Compactions>::try_load(Arc::clone(&store.inner)
-                as Arc<dyn TransactionalStorageProtocol<Compactions, MonotonicId>>)
-            .await?
+            SimpleTransactionalObject::<Compactions>::try_load(Arc::clone(&store.inner)).await?
         else {
             return Ok(None);
         };
@@ -185,12 +182,12 @@ impl FenceableCompactions {
 }
 
 pub(crate) struct CompactionsStore {
-    inner: Arc<dyn SequencedStorageProtocol<Compactions>>,
+    inner: Arc<ObjectStoreSequencedStorageProtocol<Compactions>>,
 }
 
 impl CompactionsStore {
     pub(crate) fn new(root_path: &Path, object_store: Arc<dyn ObjectStore>) -> Self {
-        let inner: Arc<dyn SequencedStorageProtocol<Compactions>> =
+        let inner: Arc<ObjectStoreSequencedStorageProtocol<Compactions>> =
             Arc::new(ObjectStoreSequencedStorageProtocol::<Compactions>::new(
                 root_path,
                 object_store,

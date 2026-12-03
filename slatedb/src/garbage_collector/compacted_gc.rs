@@ -17,17 +17,29 @@ use std::sync::Arc;
 use super::filter::retain_allowed_by_gc_filter;
 use super::{GcFilter, GcStats, GcTask, GC_DELETE_CONCURRENCY};
 
-#[derive(Clone)]
-pub(crate) struct CompactedGcTask {
+pub(crate) struct CompactedGcTask<G: GcFilter> {
     manifest_store: Arc<ManifestStore>,
     compactions_store: Arc<CompactionsStore>,
     table_store: Arc<TableStore>,
     stats: Arc<GcStats>,
     compacted_options: GarbageCollectorDirectoryOptions,
-    gc_filter: Option<Arc<dyn GcFilter>>,
+    gc_filter: Option<Arc<G>>,
 }
 
-impl std::fmt::Debug for CompactedGcTask {
+impl<G: GcFilter> Clone for CompactedGcTask<G> {
+    fn clone(&self) -> Self {
+        Self {
+            manifest_store: self.manifest_store.clone(),
+            compactions_store: self.compactions_store.clone(),
+            table_store: self.table_store.clone(),
+            stats: self.stats.clone(),
+            compacted_options: self.compacted_options,
+            gc_filter: self.gc_filter.clone(),
+        }
+    }
+}
+
+impl<G: GcFilter> std::fmt::Debug for CompactedGcTask<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompactedGcTask")
             .field("compacted_options", &self.compacted_options)
@@ -35,14 +47,14 @@ impl std::fmt::Debug for CompactedGcTask {
     }
 }
 
-impl CompactedGcTask {
+impl<G: GcFilter> CompactedGcTask<G> {
     pub(super) fn new(
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
         table_store: Arc<TableStore>,
         stats: Arc<GcStats>,
         compacted_options: GarbageCollectorDirectoryOptions,
-        gc_filter: Option<Arc<dyn GcFilter>>,
+        gc_filter: Option<Arc<G>>,
     ) -> Self {
         CompactedGcTask {
             manifest_store,
@@ -194,7 +206,7 @@ fn newest_l0_dt(manifest: &Manifest) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
-impl GcTask for CompactedGcTask {
+impl<G: GcFilter> GcTask for CompactedGcTask<G> {
     /// Collect garbage from the compacted SSTs. This will delete any compacted SSTs that are
     /// older than the minimum age specified in the options and are not active in the manifest.
     async fn collect(&self, utc_now: DateTime<Utc>) -> Result<(), SlateDBError> {
@@ -272,6 +284,7 @@ mod tests {
     use crate::compactor_state::{Compaction, CompactionSpec, SourceId};
     use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView};
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
+    use crate::garbage_collector::NoGcFilter;
     use crate::manifest::store::StoredManifest;
     use crate::manifest::{LsmTreeState, Manifest, ManifestCore, Segment};
     use crate::tablestore::TableStoreKind;
@@ -364,7 +377,7 @@ mod tests {
             dry_run: false,
         };
         let stats = Arc::new(GcStats::new(&recorder));
-        let task = CompactedGcTask::new(
+        let task = CompactedGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -471,7 +484,7 @@ mod tests {
             dry_run: false,
         };
         let stats = Arc::new(GcStats::new(&recorder));
-        let task = CompactedGcTask::new(
+        let task = CompactedGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -574,7 +587,7 @@ mod tests {
         };
         let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
         let stats = Arc::new(GcStats::new(&recorder));
-        let task = CompactedGcTask::new(
+        let task = CompactedGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -673,7 +686,7 @@ mod tests {
         };
         let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
         let stats = Arc::new(GcStats::new(&recorder));
-        let task = CompactedGcTask::new(
+        let task = CompactedGcTask::<NoGcFilter>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),

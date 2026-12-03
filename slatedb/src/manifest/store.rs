@@ -14,9 +14,9 @@ use slatedb_common::clock::SystemClock;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
 use slatedb_txn_obj::object_store::ObjectStoreSequencedStorageProtocol;
 use slatedb_txn_obj::{
-    DirtyObject, FenceableTransactionalObject, MonotonicId, SequencedStorageProtocol,
-    SimpleTransactionalObject, TransactionalObject, TransactionalObjectError,
-    TransactionalStorageProtocol,
+    BoundaryObject, DirtyObject, FenceableTransactionalObject, MonotonicId,
+    SequencedStorageProtocol, SimpleTransactionalObject, TransactionalObject,
+    TransactionalObjectError, TransactionalStorageProtocol,
 };
 use std::collections::BTreeMap;
 use std::ops::RangeBounds;
@@ -256,12 +256,9 @@ impl StoredManifest {
         clock: Arc<dyn SystemClock>,
     ) -> Result<Self, SlateDBError> {
         // Preserve original behavior: write via ManifestStore (object-store path and semantics)
-        let inner = SimpleTransactionalObject::<Manifest>::init(
-            Arc::clone(&store.inner)
-                as Arc<dyn TransactionalStorageProtocol<Manifest, MonotonicId>>,
-            manifest.clone(),
-        )
-        .await?;
+        let inner =
+            SimpleTransactionalObject::<Manifest>::init(Arc::clone(&store.inner), manifest.clone())
+                .await?;
         Ok(Self::new(inner, clock))
     }
 
@@ -291,9 +288,8 @@ impl StoredManifest {
         store: Arc<ManifestStore>,
         clock: Arc<dyn SystemClock>,
     ) -> Result<Option<Self>, SlateDBError> {
-        let Some(inner) = SimpleTransactionalObject::<Manifest>::try_load(Arc::clone(&store.inner)
-            as Arc<dyn TransactionalStorageProtocol<Manifest, MonotonicId>>)
-        .await?
+        let Some(inner) =
+            SimpleTransactionalObject::<Manifest>::try_load(Arc::clone(&store.inner)).await?
         else {
             return Ok(None);
         };
@@ -516,12 +512,12 @@ impl StoredManifest {
 }
 
 pub(crate) struct ManifestStore {
-    inner: Arc<dyn SequencedStorageProtocol<Manifest>>,
+    inner: Arc<ObjectStoreSequencedStorageProtocol<Manifest>>,
 }
 
 impl ManifestStore {
     pub(crate) fn new(root_path: &Path, object_store: Arc<dyn ObjectStore>) -> Self {
-        let inner: Arc<dyn SequencedStorageProtocol<Manifest>> =
+        let inner: Arc<ObjectStoreSequencedStorageProtocol<Manifest>> =
             Arc::new(ObjectStoreSequencedStorageProtocol::<Manifest>::new(
                 root_path,
                 object_store,

@@ -10,6 +10,7 @@ use crate::compactor_state_protocols::CompactorStateReader;
 use crate::config::{CheckpointOptions, GarbageCollectorOptions};
 use crate::db::builder::GarbageCollectorBuilder;
 use crate::error::SlateDBError;
+use crate::garbage_collector::NoGcFilter;
 use crate::manifest::store::{ManifestStore, StoredManifest};
 use crate::manifest::VersionedManifest;
 use slatedb_common::clock::SystemClock;
@@ -36,32 +37,25 @@ use crate::format::sst::BlockTransformer;
 use ulid::Ulid;
 use uuid::Uuid;
 
+use crate::compaction_filter::{CompactionFilterSupplier, NoCompactionFilterSupplier};
 pub use crate::db::builder::AdminBuilder;
 use crate::merge_operator::MergeOperatorType;
 use crate::wal::slatedb::admin::SlateDbWalAdmin;
-use crate::wal::WalAdmin;
+use crate::wal::{EitherWal, NoCustomWal, WalAdmin};
 use slatedb_txn_obj::TransactionalObject;
 
-pub(crate) enum AdminWal {
-    BuiltIn(Arc<SlateDbWalAdmin>),
-    Custom(Arc<dyn WalAdmin>),
-}
-
-impl AdminWal {
-    fn admin(&self) -> Arc<dyn WalAdmin> {
-        match self {
-            Self::BuiltIn(admin) => admin.clone(),
-            Self::Custom(admin) => admin.clone(),
-        }
-    }
-}
+/// The WAL admin of an [`Admin`]: SlateDB's admin, or the custom admin `A`.
+pub(crate) type AdminWal<A> = EitherWal<Arc<SlateDbWalAdmin>, Arc<A>>;
 
 /// An Admin struct for SlateDB administration operations.
 ///
 /// This struct provides methods for administrative functions such as
 /// reading manifests, creating checkpoints, cloning databases, and
 /// running garbage collection.
-pub struct Admin {
+pub struct Admin<
+    A: WalAdmin = NoCustomWal,
+    F: CompactionFilterSupplier = NoCompactionFilterSupplier,
+> {
     /// The path to the database.
     pub(crate) path: Path,
     /// The main object store used for manifests and compacted SSTs.
@@ -74,16 +68,14 @@ pub struct Admin {
     /// The random number generator to use for randomness.
     pub(crate) rand: Arc<DbRand>,
     pub(crate) metrics_recorder: Arc<dyn MetricsRecorder>,
-    #[cfg(feature = "compaction_filters")]
-    pub(crate) compaction_filter_supplier:
-        Option<Arc<dyn crate::compaction_filter::CompactionFilterSupplier>>,
+    pub(crate) compaction_filter_supplier: Option<Arc<F>>,
     pub(crate) merge_operator: Option<MergeOperatorType>,
     pub(crate) block_transformer: Option<Arc<dyn BlockTransformer>>,
-    pub(crate) wal: AdminWal,
+    pub(crate) wal: AdminWal<A>,
     pub(crate) retrying_main_object_store: Arc<dyn ObjectStore>,
 }
 
-impl Admin {
+impl<A: WalAdmin, F: CompactionFilterSupplier> Admin<A, F> {
     /// Read-only access to a specific or the latest manifest file.
     ///
     /// ## Arguments
@@ -232,8 +224,13 @@ impl Admin {
     ) -> Result<Compaction, crate::Error> {
         let compactions_store = Arc::new(self.compactions_store());
         let rand = Arc::new(DbRand::new(self.rand.rng().next_u64()));
-        let compaction_id =
-            Compactor::submit(spec, compactions_store, rand, self.system_clock.clone()).await?;
+        let compaction_id = Compactor::<NoCompactionFilterSupplier>::submit(
+            spec,
+            compactions_store,
+            rand,
+            self.system_clock.clone(),
+        )
+        .await?;
         let Some(compaction) = self.read_compaction(compaction_id, None).await? else {
             return Err(crate::Error::from(SlateDBError::InvalidDBState));
         };
@@ -353,8 +350,8 @@ impl Admin {
     fn garbage_collector_builder(
         &self,
         options: GarbageCollectorOptions,
-    ) -> GarbageCollectorBuilder<Path> {
-        let mut builder = GarbageCollectorBuilder::new(
+    ) -> GarbageCollectorBuilder<Path, NoGcFilter, A::Gc> {
+        let mut builder = GarbageCollectorBuilder::new_generic(
             self.path.clone(),
             self.object_store(ObjectStoreType::Main).clone(),
         )
@@ -363,8 +360,8 @@ impl Admin {
         .with_metrics_recorder(self.metrics_recorder.clone())
         .with_options(options)
         .with_seed(self.rand.rng().next_u64());
-        if let AdminWal::Custom(admin) = &self.wal {
-            builder = builder.with_wal_gc(admin.garbage_collector(&self.path));
+        if let EitherWal::Custom(admin) = &self.wal {
+            builder.set_wal_gc(admin.garbage_collector(&self.path));
         }
         builder
     }
@@ -457,9 +454,9 @@ impl Admin {
     pub(crate) fn compactor_builder(
         &self,
         options: crate::config::CompactorOptions,
-    ) -> crate::CompactorBuilder<Path> {
+    ) -> crate::CompactorBuilder<Path, F> {
         #[allow(unused_mut)]
-        let mut builder = crate::CompactorBuilder::new(
+        let mut builder = crate::CompactorBuilder::new_generic(
             self.path.clone(),
             self.object_store(ObjectStoreType::Main).clone(),
         )
@@ -468,9 +465,8 @@ impl Admin {
         .with_system_clock(self.system_clock.clone())
         .with_seed(self.rand.rng().next_u64());
 
-        #[cfg(feature = "compaction_filters")]
         if let Some(supplier) = &self.compaction_filter_supplier {
-            builder = builder.with_compaction_filter_supplier(supplier.clone());
+            builder.set_compaction_filter_supplier(supplier.clone());
         }
 
         if let Some(merge_operator) = &self.merge_operator {
@@ -489,9 +485,9 @@ impl Admin {
     pub(crate) fn compaction_worker_builder(
         &self,
         options: crate::config::CompactionWorkerOptions,
-    ) -> crate::CompactionWorkerBuilder<Path> {
+    ) -> crate::CompactionWorkerBuilder<Path, F> {
         #[allow(unused_mut)]
-        let mut builder = crate::CompactionWorkerBuilder::new(
+        let mut builder = crate::CompactionWorkerBuilder::new_generic(
             self.path.clone(),
             self.object_store(ObjectStoreType::Main).clone(),
         )
@@ -500,9 +496,8 @@ impl Admin {
         .with_system_clock(self.system_clock.clone())
         .with_seed(self.rand.rng().next_u64());
 
-        #[cfg(feature = "compaction_filters")]
         if let Some(supplier) = &self.compaction_filter_supplier {
-            builder = builder.with_compaction_filter_supplier(supplier.clone());
+            builder.set_compaction_filter_supplier(supplier.clone());
         }
 
         if let Some(merge_operator) = &self.merge_operator {
@@ -703,7 +698,6 @@ impl Admin {
         let mut deleted = self.delete_prefix(&main, Some(&marker)).await?;
         deleted.extend(
             self.wal
-                .admin()
                 .delete_wal(&self.path, false)
                 .await
                 .map_err(SlateDBError::from)?,
@@ -720,7 +714,6 @@ impl Admin {
         let mut paths = paths.iter().map(Path::to_string).collect::<BTreeSet<_>>();
         let wal_paths = self
             .wal
-            .admin()
             .delete_wal(&self.path, true)
             .await
             .map_err(SlateDBError::from)?;
@@ -855,15 +848,25 @@ impl Admin {
     pub fn create_clone_builder_from_source(
         &self,
         source: CloneSourceSpec<(Bound<Bytes>, Bound<Bytes>)>,
-    ) -> CloneBuilder<(Bound<Bytes>, Bound<Bytes>)> {
-        CloneBuilder::new(
+    ) -> CloneBuilder<(Bound<Bytes>, Bound<Bytes>), A> {
+        let mut builder = CloneBuilder::new(
             self.path.clone(),
             source,
             self.retrying_main_object_store.clone(),
-        )
-        .with_wal_admin(self.wal.admin())
+        );
+        match &self.wal {
+            EitherWal::Default(admin) => {
+                builder.with_wal_object_store(admin.object_store().clone())
+            }
+            EitherWal::Custom(admin) => {
+                builder.set_wal_admin(admin.clone());
+                builder
+            }
+        }
     }
+}
 
+impl Admin {
     /// Creates a new builder for an admin client at the given path.
     ///
     /// ## Arguments
@@ -1026,6 +1029,7 @@ async fn collect_prefix(
 
 #[cfg(test)]
 mod tests {
+    use crate::admin::Admin;
     use crate::admin::{load_object_store_from_env, AdminBuilder};
     use crate::compactions_store::{CompactionsStore, StoredCompactions};
     use crate::compactor_state::{Compaction, CompactionSpec, CompactionStatus, SourceId};
@@ -1038,6 +1042,7 @@ mod tests {
     use crate::manifest::store::{ManifestStore, StoredManifest};
     use crate::manifest::ManifestCore;
     use crate::test_utils::{FlakyObjectStore, StringConcatMergeOperator};
+    use crate::wal::WalAdmin;
     use crate::ErrorKind;
     use object_store::memory::InMemory;
     use object_store::path::Path;
@@ -1159,37 +1164,47 @@ mod tests {
         let wal = Arc::new(FlakyObjectStore::new(Arc::new(InMemory::new()), 0));
         let recorder = Arc::new(DefaultMetricsRecorder::new());
         let custom_wal = Arc::new(FlakyObjectStore::new(Arc::new(InMemory::new()), 0));
-        let mut builder = AdminBuilder::new(path, main.clone())
+        let builder = AdminBuilder::new(path, main.clone())
             .with_wal_object_store(wal.clone())
             .with_metrics_recorder(recorder.clone());
-        if task == "custom_wal_gc" {
-            builder =
-                builder.with_wal_admin(Arc::new(crate::wal::slatedb::admin::SlateDbWalAdmin::new(
-                    custom_wal.clone(),
-                    Arc::new(fail_parallel::FailPointRegistry::new()),
-                )));
-        }
-        let admin = builder.build();
         let token = CancellationToken::new();
         token.cancel();
         let mut gc_options = GarbageCollectorOptions::default();
         if !collect_fences {
             gc_options.wal_fence_options = None;
         }
-        match task {
-            "gc" | "custom_wal_gc" => admin.run_gc_once(gc_options).await.unwrap(),
-            "compactor" => admin
-                .run_compactor_with_options(
-                    token,
-                    CompactorOptions {
-                        worker: None,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap(),
-            "worker" => admin.run_compaction_worker(token).await.unwrap(),
-            _ => unreachable!(),
+        async fn run_task<A: WalAdmin>(
+            admin: Admin<A>,
+            task: &str,
+            token: CancellationToken,
+            gc_options: GarbageCollectorOptions,
+        ) {
+            match task {
+                "gc" | "custom_wal_gc" => admin.run_gc_once(gc_options).await.unwrap(),
+                "compactor" => admin
+                    .run_compactor_with_options(
+                        token,
+                        CompactorOptions {
+                            worker: None,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                "worker" => admin.run_compaction_worker(token).await.unwrap(),
+                _ => unreachable!(),
+            }
+        }
+        if task == "custom_wal_gc" {
+            let admin = builder
+                .with_wal_admin(Arc::new(crate::wal::slatedb::admin::SlateDbWalAdmin::new(
+                    custom_wal.clone(),
+                    Arc::new(fail_parallel::FailPointRegistry::new()),
+                )))
+                .build();
+            run_task(admin, task, token, gc_options).await;
+        } else {
+            run_task(builder.build(), task, token, gc_options).await;
         }
 
         let component = if task.ends_with("gc") {
@@ -1753,7 +1768,6 @@ mod tests {
 
         struct NoopFilter;
 
-        #[async_trait::async_trait]
         impl CompactionFilter for NoopFilter {
             async fn filter(
                 &mut self,
@@ -1768,13 +1782,13 @@ mod tests {
 
         struct NoopFilterSupplier;
 
-        #[async_trait::async_trait]
         impl CompactionFilterSupplier for NoopFilterSupplier {
+            type Filter = NoopFilter;
             async fn create_compaction_filter(
                 &self,
                 _context: &CompactionJobContext,
-            ) -> Result<Box<dyn CompactionFilter>, CompactionFilterError> {
-                Ok(Box::new(NoopFilter))
+            ) -> Result<Self::Filter, CompactionFilterError> {
+                Ok(NoopFilter)
             }
         }
 

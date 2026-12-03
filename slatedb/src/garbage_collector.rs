@@ -26,7 +26,6 @@ use crate::tablestore::TableStore;
 use crate::utils::WatchableOnceCell;
 use crate::wal::slatedb::gc::{SlateDbWalGc, WalGcMode};
 use crate::wal::slatedb::store::WalTableStore;
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use compacted_gc::CompactedGcTask;
 use compactions_gc::CompactionsGcTask;
@@ -52,9 +51,9 @@ mod manifest_gc;
 pub mod stats;
 mod wal_gc;
 
-use crate::wal::WalGc;
+use crate::wal::{EitherWal, NoCustomWal, WalGc};
 pub(crate) use filter::retain_allowed_by_gc_filter;
-pub use filter::GcFilter;
+pub use filter::{GcFilter, NoGcFilter};
 
 pub(crate) const DEFAULT_MIN_AGE: Duration = Duration::from_secs(300);
 pub(crate) const DEFAULT_INTERVAL: Duration = Duration::from_secs(600);
@@ -96,23 +95,41 @@ pub(crate) enum GcMessage {
 /// The garbage collector uses configurable intervals and minimum age thresholds for each
 /// type of data to ensure that recently created data isn't immediately deleted, which
 /// helps prevent removing files that might still be referenced by in-flight operations.
-#[derive(Clone)]
-pub struct GarbageCollector {
+pub struct GarbageCollector<G: GcFilter = NoGcFilter, W: WalGc = NoCustomWal> {
     manifest_store: Arc<ManifestStore>,
     options: GarbageCollectorOptions,
     stats: Arc<GcStats>,
     system_clock: Arc<dyn SystemClock>,
     task_executor: Arc<MessageHandlerExecutor>,
-    manifest_gc_task: Option<ManifestGcTask>,
-    wal_gc_task: Option<WalGcTask>,
-    wal_fence_gc_task: Option<WalGcTask>,
-    compacted_gc_task: Option<CompactedGcTask>,
-    compactions_gc_task: Option<CompactionsGcTask>,
+    manifest_gc_task: Option<ManifestGcTask<G>>,
+    wal_gc_task: Option<WalGcTask<EitherWal<SlateDbWalGc<G>, Arc<W>>>>,
+    wal_fence_gc_task: Option<WalGcTask<SlateDbWalGc<G>>>,
+    compacted_gc_task: Option<CompactedGcTask<G>>,
+    compactions_gc_task: Option<CompactionsGcTask<G>>,
     detach_gc_task: Option<DetachGcTask>,
 }
 
-#[async_trait]
-impl MessageHandler<GcMessage> for GarbageCollector {
+impl<G: GcFilter, W: WalGc> Clone for GarbageCollector<G, W> {
+    fn clone(&self) -> Self {
+        Self {
+            manifest_store: self.manifest_store.clone(),
+            options: self.options.clone(),
+            stats: self.stats.clone(),
+            system_clock: self.system_clock.clone(),
+            task_executor: self.task_executor.clone(),
+            manifest_gc_task: self.manifest_gc_task.clone(),
+            wal_gc_task: self.wal_gc_task.clone(),
+            wal_fence_gc_task: self.wal_fence_gc_task.clone(),
+            compacted_gc_task: self.compacted_gc_task.clone(),
+            compactions_gc_task: self.compactions_gc_task.clone(),
+            detach_gc_task: self.detach_gc_task.clone(),
+        }
+    }
+}
+
+impl<G: GcFilter, W: WalGc> MessageHandler<GcMessage> for GarbageCollector<G, W> {
+    type Notifier = crate::dispatcher::NoNotifier;
+
     fn tickers(&mut self) -> Vec<MessageTickerDef<GcMessage>> {
         let mut tickers: Vec<MessageTickerDef<GcMessage>> = Vec::new();
 
@@ -206,7 +223,7 @@ impl MessageHandler<GcMessage> for GarbageCollector {
 
     async fn cleanup(
         &mut self,
-        _messages: BoxStream<'async_trait, GcMessage>,
+        _messages: BoxStream<'_, GcMessage>,
         _result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         info!("garbage collector shutdown");
@@ -214,7 +231,7 @@ impl MessageHandler<GcMessage> for GarbageCollector {
     }
 }
 
-impl GarbageCollector {
+impl<G: GcFilter, W: WalGc> GarbageCollector<G, W> {
     /// Creates a new `GarbageCollector` instance.
     ///
     /// # Arguments
@@ -237,8 +254,8 @@ impl GarbageCollector {
         options: GarbageCollectorOptions,
         recorder: &MetricsRecorderHelper,
         system_clock: Arc<dyn SystemClock>,
-        gc_filter: Option<Arc<dyn GcFilter>>,
-        wal_gc: Option<Arc<dyn WalGc>>,
+        gc_filter: Option<Arc<G>>,
+        wal_gc: Option<Arc<W>>,
     ) -> Self {
         let stats = Arc::new(GcStats::new(recorder));
         // The standalone GC lifecycle does not surface a closed result yet, so the
@@ -249,14 +266,15 @@ impl GarbageCollector {
             system_clock.clone(),
         ));
         let wal_gc_task = options.wal_options.map(|wal_options| {
-            let wal_gc = wal_gc.unwrap_or_else(|| {
-                Arc::new(SlateDbWalGc::new(
+            let wal_gc = Arc::new(match wal_gc {
+                Some(wal_gc) => EitherWal::Custom(wal_gc),
+                None => EitherWal::Default(SlateDbWalGc::new(
                     wal_store.clone(),
                     stats.clone(),
                     WalGcMode::Regular,
                     gc_filter.clone(),
                     system_clock.clone(),
-                ))
+                )),
             });
             WalGcTask::new(
                 manifest_store.clone(),
@@ -349,7 +367,7 @@ impl GarbageCollector {
         self.task_executor
             .add_handler(
                 GC_TASK_NAME.to_string(),
-                Box::new(self.clone()),
+                self.clone(),
                 rx,
                 &Handle::current(),
             )
@@ -504,7 +522,6 @@ mod tests {
         allowed_locations: HashSet<Path>,
     }
 
-    #[async_trait]
     impl GcFilter for LocationGcFilter {
         async fn filter(&self, candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata> {
             candidates
@@ -1207,7 +1224,7 @@ mod tests {
             boundary_files_enabled: true,
             object_store_max_retries: None,
         };
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store,
             table_store.clone(),
@@ -1280,7 +1297,7 @@ mod tests {
         };
         let recorder = Arc::new(DefaultMetricsRecorder::new());
         let helper = MetricsRecorderHelper::new(recorder.clone(), Default::default());
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store,
             table_store.clone(),
@@ -1348,7 +1365,7 @@ mod tests {
             boundary_files_enabled: true,
             object_store_max_retries: None,
         };
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store,
             table_store.clone(),
@@ -1431,7 +1448,7 @@ mod tests {
             boundary_files_enabled: true,
             object_store_max_retries: None,
         };
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store,
             table_store.clone(),
@@ -1918,7 +1935,7 @@ mod tests {
             object_store_max_retries: None,
         };
 
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -1998,7 +2015,7 @@ mod tests {
             object_store_max_retries: None,
         };
 
-        let mut gc = GarbageCollector::new(
+        let mut gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -2073,7 +2090,7 @@ mod tests {
             object_store_max_retries: None,
         };
 
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -2126,7 +2143,7 @@ mod tests {
             object_store_max_retries: None,
         };
 
-        let mut gc = GarbageCollector::new(
+        let mut gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store,
             compactions_store,
             table_store,
@@ -2183,7 +2200,7 @@ mod tests {
             object_store_max_retries: None,
         };
 
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -2516,7 +2533,7 @@ mod tests {
             object_store_max_retries: None,
         };
         let recorder = MetricsRecorderHelper::noop();
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<_, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),
@@ -2620,7 +2637,7 @@ mod tests {
         };
         let recorder = Arc::new(DefaultMetricsRecorder::new());
         let helper = MetricsRecorderHelper::new(recorder.clone(), Default::default());
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<_, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store,
             table_store.clone(),
@@ -2753,7 +2770,7 @@ mod tests {
             object_store_max_retries: None,
         };
         let recorder = MetricsRecorderHelper::noop();
-        let gc = GarbageCollector::new(
+        let gc = GarbageCollector::<NoGcFilter, NoCustomWal>::new(
             manifest_store.clone(),
             compactions_store.clone(),
             table_store.clone(),

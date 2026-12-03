@@ -101,7 +101,7 @@ impl MemtableFlusher {
         let tracker = FlushTracker::new(inner, uploader, manifest_writer, l0_stall_tx);
         executor.add_handler(
             TRACKER_TASK_NAME.to_string(),
-            Box::new(tracker),
+            tracker,
             self.messages_rx.clone(),
             tokio_handle,
         )?;

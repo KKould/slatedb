@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use log::info;
 use rand::Rng;
@@ -213,7 +212,6 @@ enum WorkloadOperation {
     WriteBatch,
 }
 
-#[async_trait]
 impl Actor for WorkloadActor {
     /// Executes one mixed deterministic workload step against the shared
     /// database while verifying reads against actor-local monotonic observations.

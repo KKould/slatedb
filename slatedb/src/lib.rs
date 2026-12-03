@@ -36,10 +36,9 @@ pub use batch::WriteBatch;
 pub use block_cache_policy::BlockCachePolicy;
 pub use bytes_range::ByteRangeBounds;
 pub use checkpoint::{Checkpoint, CheckpointCreateResult, CheckpointHandle};
-#[cfg(feature = "compaction_filters")]
 pub use compaction_filter::{
     CompactionFilter, CompactionFilterDecision, CompactionFilterError, CompactionFilterSupplier,
-    CompactionJobContext,
+    CompactionJobContext, NoCompactionFilterSupplier,
 };
 pub use compaction_worker::CompactionWorker;
 pub use compactor::CompactorBuilder;
@@ -61,7 +60,7 @@ pub use filter_policy::{
 };
 pub use format::sst::BlockTransformer;
 pub use garbage_collector::stats as garbage_collector_stats;
-pub use garbage_collector::{GarbageCollectorBuilder, GcFilter};
+pub use garbage_collector::{GarbageCollectorBuilder, GcFilter, NoGcFilter};
 pub use instrumented_object_store::stats as instrumented_object_store_stats;
 pub use iter::IterationOrder;
 pub use manifest::VersionedManifest;
@@ -112,9 +111,7 @@ mod bytes_generator;
 mod bytes_range;
 mod checkpoint;
 mod clone;
-#[cfg(feature = "compaction_filters")]
 mod compaction_filter;
-#[cfg(feature = "compaction_filters")]
 mod compaction_filter_iterator;
 mod compactions_store;
 mod compactor_executor;

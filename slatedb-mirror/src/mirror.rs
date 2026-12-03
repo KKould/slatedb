@@ -208,16 +208,17 @@ fn bytes_payload(bytes: Bytes) -> GetResultPayload {
 /// # Ok(())
 /// # }
 /// ```
-pub struct ObjectStoreMirror {
-    pub(crate) inner: Arc<Inner>,
+pub struct ObjectStoreMirror<P: MirrorPolicy, V: Vfs = StdVfs> {
+    pub(crate) inner: Arc<Inner<V>>,
+    pub(crate) policy: Arc<P>,
 }
 
-impl ObjectStoreMirror {
+impl<P: MirrorPolicy> ObjectStoreMirror<P> {
     pub fn builder(
         local_dir: impl Into<PathBuf>,
         object_store: Arc<dyn ObjectStore>,
-        policy: Arc<dyn MirrorPolicy>,
-    ) -> ObjectStoreMirrorBuilder {
+        policy: Arc<P>,
+    ) -> ObjectStoreMirrorBuilder<P> {
         ObjectStoreMirrorBuilder {
             local_dir: local_dir.into(),
             remote: object_store,
@@ -229,9 +230,11 @@ impl ObjectStoreMirror {
             max_retries: None,
         }
     }
+}
 
+impl<P: MirrorPolicy, V: Vfs> ObjectStoreMirror<P, V> {
     /// A handle to this mirror, like the one the policy gets.
-    pub fn handle(&self) -> MirrorHandle {
+    pub fn handle(&self) -> MirrorHandle<V> {
         MirrorHandle {
             inner: Arc::clone(&self.inner),
         }
@@ -261,8 +264,7 @@ impl ObjectStoreMirror {
         // An `observe` error can be about another object that `observe`
         // fetched. Wrap it, so that an error like `NotFound` is not read as a
         // missing `location`.
-        inner
-            .policy
+        self.policy
             .observe(location, &bytes, &self.handle())
             .await
             .map_err(policy_error)?;
@@ -363,13 +365,13 @@ impl ObjectStoreMirror {
     }
 }
 
-impl Drop for ObjectStoreMirror {
+impl<P: MirrorPolicy, V: Vfs> Drop for ObjectStoreMirror<P, V> {
     fn drop(&mut self) {
         self.inner.shutdown.cancel();
     }
 }
 
-impl fmt::Debug for ObjectStoreMirror {
+impl<P: MirrorPolicy, V: Vfs> fmt::Debug for ObjectStoreMirror<P, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObjectStoreMirror")
             .field("root", &self.inner.root)
@@ -378,14 +380,14 @@ impl fmt::Debug for ObjectStoreMirror {
     }
 }
 
-impl fmt::Display for ObjectStoreMirror {
+impl<P: MirrorPolicy, V: Vfs> fmt::Display for ObjectStoreMirror<P, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ObjectStoreMirror({})", self.inner.remote)
     }
 }
 
 #[async_trait]
-impl ObjectStore for ObjectStoreMirror {
+impl<P: MirrorPolicy, V: Vfs> ObjectStore for ObjectStoreMirror<P, V> {
     async fn put_opts(
         &self,
         location: &Path,
@@ -393,7 +395,7 @@ impl ObjectStore for ObjectStoreMirror {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         let inner = &self.inner;
-        let route = inner
+        let route = self
             .policy
             .put_route(location, &opts)
             .map_err(policy_error)?;
@@ -402,8 +404,7 @@ impl ObjectStore for ObjectStoreMirror {
             WriteRoute::Observe => {
                 let bytes = Bytes::from(payload.clone());
                 let put = inner.remote.put_opts(location, payload, opts).await?;
-                inner
-                    .policy
+                self.policy
                     .observe(location, &bytes, &self.handle())
                     .await
                     .map_err(|err| committed(location, err))?;
@@ -419,7 +420,7 @@ impl ObjectStore for ObjectStoreMirror {
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         let inner = &self.inner;
-        let route = inner
+        let route = self
             .policy
             .put_multipart_route(location, &opts)
             .map_err(policy_error)?;
@@ -435,7 +436,7 @@ impl ObjectStore for ObjectStoreMirror {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let inner = &self.inner;
-        let route = inner
+        let route = self
             .policy
             .read_route(location, &options)
             .map_err(policy_error)?;
@@ -503,18 +504,18 @@ impl ObjectStore for ObjectStoreMirror {
 }
 
 /// Configures and builds an [`ObjectStoreMirror`].
-pub struct ObjectStoreMirrorBuilder {
+pub struct ObjectStoreMirrorBuilder<P: MirrorPolicy, V: Vfs = StdVfs> {
     local_dir: PathBuf,
     remote: Arc<dyn ObjectStore>,
-    policy: Arc<dyn MirrorPolicy>,
-    vfs: Arc<dyn Vfs>,
+    policy: Arc<P>,
+    vfs: Arc<V>,
     clock: Arc<dyn SystemClock>,
     download_concurrency: usize,
     remote_scan_interval: Option<Duration>,
     max_retries: Option<u32>,
 }
 
-impl fmt::Debug for ObjectStoreMirrorBuilder {
+impl<P: MirrorPolicy, V: Vfs> fmt::Debug for ObjectStoreMirrorBuilder<P, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObjectStoreMirrorBuilder")
             .field("local_dir", &self.local_dir)
@@ -527,12 +528,20 @@ impl fmt::Debug for ObjectStoreMirrorBuilder {
     }
 }
 
-impl ObjectStoreMirrorBuilder {
+impl<P: MirrorPolicy, V: Vfs> ObjectStoreMirrorBuilder<P, V> {
     /// Sets the virtual filesystem used for local I/O. The default is
     /// [`StdVfs`].
-    pub fn with_vfs(mut self, vfs: Arc<dyn Vfs>) -> Self {
-        self.vfs = vfs;
-        self
+    pub fn with_vfs<V2: Vfs>(self, vfs: Arc<V2>) -> ObjectStoreMirrorBuilder<P, V2> {
+        ObjectStoreMirrorBuilder {
+            local_dir: self.local_dir,
+            remote: self.remote,
+            policy: self.policy,
+            vfs,
+            clock: self.clock,
+            download_concurrency: self.download_concurrency,
+            remote_scan_interval: self.remote_scan_interval,
+            max_retries: self.max_retries,
+        }
     }
 
     /// Sets the maximum number of concurrent downloads used by `fetch`,
@@ -572,7 +581,7 @@ impl ObjectStoreMirrorBuilder {
     /// Validates the configuration, acquires the cache-directory lock, cleans
     /// invalid local entries, and spawns the warm of the remaining local
     /// copies, the remote scan, and `MirrorPolicy::run`.
-    pub async fn build(self) -> object_store::Result<Arc<ObjectStoreMirror>> {
+    pub async fn build(self) -> object_store::Result<Arc<ObjectStoreMirror<P, V>>> {
         let invalid = |message: &str| -> object_store::Error {
             MirrorError::InvalidConfig {
                 message: message.to_string(),
@@ -602,7 +611,6 @@ impl ObjectStoreMirrorBuilder {
         let inner = Arc::new(Inner::new(
             self.local_dir,
             self.remote,
-            self.policy,
             self.vfs,
             Arc::clone(&self.clock),
             Retry::new(self.clock, self.max_retries),
@@ -623,17 +631,19 @@ impl ObjectStoreMirrorBuilder {
         let handle = MirrorHandle {
             inner: Arc::clone(&inner),
         };
-        inner.spawn(Arc::clone(&inner.policy).run(handle));
-        Ok(Arc::new(ObjectStoreMirror { inner }))
+        inner.spawn(Arc::clone(&self.policy).run(handle));
+        Ok(Arc::new(ObjectStoreMirror {
+            inner,
+            policy: self.policy,
+        }))
     }
 }
 
 /// Mirrors every object. For unit tests.
 #[cfg(test)]
-struct MirrorAll;
+pub(crate) struct MirrorAll;
 
 #[cfg(test)]
-#[async_trait]
 impl MirrorPolicy for MirrorAll {
     fn read_route(&self, _path: &Path, _options: &GetOptions) -> object_store::Result<ReadRoute> {
         Ok(ReadRoute::Local)
@@ -653,7 +663,7 @@ impl MirrorPolicy for MirrorAll {
 }
 
 #[cfg(test)]
-impl ObjectStoreMirror {
+impl ObjectStoreMirror<MirrorAll> {
     /// Builds a mirror of `remote` in `root` that mirrors every object and has
     /// no remote scan. For unit tests.
     pub(crate) async fn for_test(
@@ -821,8 +831,9 @@ mod tests {
         held_writes: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl Vfs for GatedVfs {
+        type Writer = GatedWriter;
+
         async fn create_dir_all(&self, path: &StdPath) -> std::io::Result<()> {
             self.inner.create_dir_all(path).await
         }
@@ -847,12 +858,12 @@ mod tests {
             self.inner.read(path).await
         }
 
-        async fn create(&self, path: &StdPath) -> std::io::Result<Box<dyn VfsWriter>> {
-            Ok(Box::new(GatedWriter {
+        async fn create(&self, path: &StdPath) -> std::io::Result<GatedWriter> {
+            Ok(GatedWriter {
                 inner: self.inner.create(path).await?,
                 gate: Arc::clone(&self.write_gate),
                 held: Arc::clone(&self.held_writes),
-            }))
+            })
         }
 
         async fn rename(&self, from: &StdPath, to: &StdPath) -> std::io::Result<()> {
@@ -870,12 +881,11 @@ mod tests {
 
     #[derive(Debug)]
     struct GatedWriter {
-        inner: Box<dyn VfsWriter>,
+        inner: slatedb_common::vfs::StdVfsWriter,
         gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
         held: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl VfsWriter for GatedWriter {
         async fn write(&mut self, bytes: Bytes) -> std::io::Result<()> {
             let gate = self.gate.lock().clone();
@@ -925,7 +935,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl MirrorPolicy for TestPolicy {
         fn read_route(
             &self,
@@ -968,11 +977,11 @@ mod tests {
             })
         }
 
-        async fn observe(
+        async fn observe<V: Vfs>(
             &self,
             path: &Path,
             bytes: &Bytes,
-            mirror: &MirrorHandle,
+            mirror: &MirrorHandle<V>,
         ) -> object_store::Result<()> {
             self.observed.lock().push((path.clone(), bytes.clone()));
             if self.fail_observe.load(Ordering::SeqCst) {
@@ -990,7 +999,7 @@ mod tests {
             mirror.fetch(paths).await
         }
 
-        async fn run(self: Arc<Self>, _mirror: MirrorHandle) {
+        async fn run<V: Vfs>(self: Arc<Self>, _mirror: MirrorHandle<V>) {
             let _stopped = SetOnDrop(Arc::clone(&self.run_stopped));
             self.run_started.store(true, Ordering::SeqCst);
             std::future::pending::<()>().await;
@@ -1002,7 +1011,7 @@ mod tests {
         root: PathBuf,
         store: Arc<TestStore>,
         policy: Arc<TestPolicy>,
-        mirror: Arc<ObjectStoreMirror>,
+        mirror: Arc<ObjectStoreMirror<TestPolicy>>,
     }
 
     impl Fixture {
@@ -1061,11 +1070,11 @@ mod tests {
         store: &Arc<TestStore>,
         policy: &Arc<TestPolicy>,
         concurrency: usize,
-    ) -> object_store::Result<Arc<ObjectStoreMirror>> {
+    ) -> object_store::Result<Arc<ObjectStoreMirror<TestPolicy>>> {
         ObjectStoreMirror::builder(
             root,
             Arc::clone(store) as Arc<dyn ObjectStore>,
-            Arc::clone(policy) as Arc<dyn MirrorPolicy>,
+            Arc::clone(policy),
         )
         .with_download_concurrency(concurrency)
         .with_remote_scan_interval(None)
@@ -1534,10 +1543,10 @@ mod tests {
         let mirror = ObjectStoreMirror::builder(
             &root,
             Arc::clone(&store) as Arc<dyn ObjectStore>,
-            Arc::clone(&policy) as Arc<dyn MirrorPolicy>,
+            Arc::clone(&policy),
         )
         .with_remote_scan_interval(None)
-        .with_vfs(Arc::clone(&vfs) as Arc<dyn Vfs>)
+        .with_vfs(Arc::clone(&vfs))
         .build()
         .await
         .unwrap();
@@ -1676,8 +1685,9 @@ mod tests {
         warmed: Mutex<Vec<PathBuf>>,
     }
 
-    #[async_trait]
     impl Vfs for WarmRecordingVfs {
+        type Writer = slatedb_common::vfs::StdVfsWriter;
+
         async fn create_dir_all(&self, path: &StdPath) -> std::io::Result<()> {
             self.inner.create_dir_all(path).await
         }
@@ -1697,7 +1707,10 @@ mod tests {
         async fn read(&self, path: &StdPath) -> std::io::Result<Bytes> {
             self.inner.read(path).await
         }
-        async fn create(&self, path: &StdPath) -> std::io::Result<Box<dyn VfsWriter>> {
+        async fn create(
+            &self,
+            path: &StdPath,
+        ) -> std::io::Result<slatedb_common::vfs::StdVfsWriter> {
             self.inner.create(path).await
         }
         async fn rename(&self, from: &StdPath, to: &StdPath) -> std::io::Result<()> {
@@ -1739,9 +1752,9 @@ mod tests {
             let built = ObjectStoreMirror::builder(
                 &root,
                 Arc::clone(&store) as Arc<dyn ObjectStore>,
-                Arc::clone(&policy) as Arc<dyn MirrorPolicy>,
+                Arc::clone(&policy),
             )
-            .with_vfs(Arc::clone(&vfs) as Arc<dyn Vfs>)
+            .with_vfs(Arc::clone(&vfs))
             .with_remote_scan_interval(None)
             .build()
             .await;

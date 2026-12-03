@@ -11,7 +11,6 @@
 //! - manifest mutation
 //! - manifest durability sequencing
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -152,8 +151,9 @@ impl FlushTracker {
     }
 }
 
-#[async_trait]
 impl MessageHandler<TrackerMessage> for FlushTracker {
+    type Notifier = crate::dispatcher::NoNotifier;
+
     async fn handle(&mut self, message: TrackerMessage) -> Result<(), SlateDBError> {
         match message {
             TrackerMessage::MemtableFrozen => {
@@ -187,7 +187,7 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
 
     async fn cleanup(
         &mut self,
-        mut messages: BoxStream<'async_trait, TrackerMessage>,
+        mut messages: BoxStream<'_, TrackerMessage>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         let err = result.err().unwrap_or(SlateDBError::Closed);

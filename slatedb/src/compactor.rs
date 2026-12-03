@@ -59,7 +59,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use fail_parallel::FailPointRegistry;
 use futures::stream::BoxStream;
@@ -70,8 +69,7 @@ use tracing::instrument;
 use ulid::Ulid;
 
 use crate::block_cache_policy::BlockCachePolicy;
-#[cfg(feature = "compaction_filters")]
-use crate::compaction_filter::CompactionFilterSupplier;
+use crate::compaction_filter::{CompactionFilterSupplier, NoCompactionFilterSupplier};
 use crate::compaction_worker::CompactionWorkerHandler;
 use crate::compactions_store::{CompactionsStore, StoredCompactions};
 use crate::compactor::stats::CompactionStats;
@@ -312,8 +310,7 @@ pub(crate) enum CompactorMessage {
 /// The Executor does the actual work of compacting sorted runs by sort-merging them into a new
 /// sorted run. It implements the [`CompactionExecutor`] trait. Currently, the only implementation
 /// is the [`TokioCompactionExecutor`] which runs compaction on a local tokio runtime.
-#[derive(Clone)]
-pub struct Compactor {
+pub struct Compactor<F: CompactionFilterSupplier = NoCompactionFilterSupplier> {
     manifest_store: Arc<ManifestStore>,
     compactions_store: Arc<CompactionsStore>,
     /// Object store, SST format and root path for the in-process worker's
@@ -332,11 +329,34 @@ pub struct Compactor {
     system_clock: Arc<dyn SystemClock>,
     fp_registry: Arc<FailPointRegistry>,
     merge_operator: Option<MergeOperatorType>,
-    #[cfg(feature = "compaction_filters")]
-    compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    compaction_filter_supplier: Option<Arc<F>>,
 }
 
-impl Compactor {
+impl<F: CompactionFilterSupplier> Clone for Compactor<F> {
+    fn clone(&self) -> Self {
+        Self {
+            manifest_store: self.manifest_store.clone(),
+            compactions_store: self.compactions_store.clone(),
+            main_object_store: self.main_object_store.clone(),
+            sst_format: self.sst_format.clone(),
+            path: self.path.clone(),
+            options: self.options.clone(),
+            scheduler_supplier: self.scheduler_supplier.clone(),
+            expected_epoch: self.expected_epoch,
+            task_executor: self.task_executor.clone(),
+            compactor_runtime: self.compactor_runtime.clone(),
+            rand: self.rand.clone(),
+            stats: self.stats.clone(),
+            recorder: self.recorder.clone(),
+            system_clock: self.system_clock.clone(),
+            fp_registry: self.fp_registry.clone(),
+            merge_operator: self.merge_operator.clone(),
+            compaction_filter_supplier: self.compaction_filter_supplier.clone(),
+        }
+    }
+}
+
+impl<F: CompactionFilterSupplier> Compactor<F> {
     #[cfg_attr(not(feature = "compaction_filters"), allow(clippy::too_many_arguments))]
     pub(crate) fn new(
         manifest_store: Arc<ManifestStore>,
@@ -354,9 +374,7 @@ impl Compactor {
         fp_registry: Arc<FailPointRegistry>,
         closed_result: Arc<dyn ClosedResultWriter>,
         merge_operator: Option<MergeOperatorType>,
-        #[cfg(feature = "compaction_filters")] compaction_filter_supplier: Option<
-            Arc<dyn CompactionFilterSupplier>,
-        >,
+        compaction_filter_supplier: Option<Arc<F>>,
     ) -> Self {
         let stats = Arc::new(CompactionStats::new(recorder));
         let task_executor = Arc::new(MessageHandlerExecutor::new(
@@ -380,7 +398,6 @@ impl Compactor {
             system_clock,
             fp_registry,
             merge_operator,
-            #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier,
         }
     }
@@ -466,13 +483,12 @@ impl Compactor {
                 self.system_clock.clone(),
                 self.fp_registry.clone(),
                 self.merge_operator.clone(),
-                #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier.clone(),
             );
             self.task_executor
                 .add_handler(
                     crate::compaction_worker::COMPACTION_WORKER_TASK_NAME.to_string(),
-                    Box::new(worker_handler),
+                    worker_handler,
                     worker_rx,
                     &Handle::current(),
                 )
@@ -482,7 +498,7 @@ impl Compactor {
         self.task_executor
             .add_handler(
                 COMPACTOR_TASK_NAME.to_string(),
-                Box::new(handler),
+                handler,
                 rx,
                 &Handle::current(),
             )
@@ -592,8 +608,9 @@ pub(crate) struct CompactorEventHandler {
     last_incremental_commit: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-#[async_trait]
 impl MessageHandler<CompactorMessage> for CompactorEventHandler {
+    type Notifier = crate::dispatcher::NoNotifier;
+
     fn tickers(&mut self) -> Vec<MessageTickerDef<CompactorMessage>> {
         vec![
             MessageTickerDef::new(
@@ -632,7 +649,7 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
 
     async fn cleanup(
         &mut self,
-        mut _messages: BoxStream<'async_trait, CompactorMessage>,
+        mut _messages: BoxStream<'_, CompactorMessage>,
         _result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         Ok(())
@@ -4488,7 +4505,7 @@ mod tests {
         .unwrap();
 
         let spec = CompactionSpec::new(vec![SourceId::SortedRun(0)], 0);
-        let compaction_id = Compactor::submit(
+        let compaction_id = Compactor::<NoCompactionFilterSupplier>::submit(
             spec.clone(),
             compactions_store.clone(),
             Arc::new(DbRand::default()),
@@ -4551,7 +4568,7 @@ mod tests {
             let compactions_store = compactions_store.clone();
             let system_clock = system_clock.clone();
             async move {
-                Compactor::submit(
+                Compactor::<NoCompactionFilterSupplier>::submit(
                     spec,
                     compactions_store,
                     Arc::new(DbRand::default()),
@@ -4696,7 +4713,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(specs.len(), 1);
-        let compaction_id = Compactor::submit(
+        let compaction_id = Compactor::<NoCompactionFilterSupplier>::submit(
             specs[0].clone(),
             compactions_store.clone(),
             Arc::new(DbRand::default()),
@@ -5157,7 +5174,7 @@ mod tests {
         options: Settings,
         db: Db,
         scheduler: Arc<MockScheduler>,
-        real_executor: Arc<TokioCompactionExecutor>,
+        real_executor: Arc<TokioCompactionExecutor<NoCompactionFilterSupplier>>,
         real_executor_rx: async_channel::Receiver<WorkerMessage>,
         test_recorder: Arc<slatedb_common::metrics::DefaultMetricsRecorder>,
         handler: CompactorEventHandler,
@@ -5200,7 +5217,6 @@ mod tests {
                     worker_stats: stats::WorkerStats::new(&recorder, "test-worker"),
                     clock: system_clock.clone(),
                     merge_operator: None,
-                    #[cfg(feature = "compaction_filters")]
                     compaction_filter_supplier: None,
                 },
             ));
@@ -5271,7 +5287,6 @@ mod tests {
                     worker_stats: stats::WorkerStats::noop(),
                     clock: system_clock.clone(),
                     merge_operator: None,
-                    #[cfg(feature = "compaction_filters")]
                     compaction_filter_supplier: None,
                 },
             ));
@@ -5639,7 +5654,7 @@ mod tests {
         let rand = Arc::new(DbRand::default());
         let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
         for source in [1u32, 2u32] {
-            Compactor::submit(
+            Compactor::<NoCompactionFilterSupplier>::submit(
                 CompactionSpec::new(vec![SourceId::SortedRun(source)], source),
                 fixture.compactions_store.clone(),
                 rand.clone(),

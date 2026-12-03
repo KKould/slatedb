@@ -30,7 +30,6 @@ use crate::memtable_flusher::CheckpointCursor;
 use crate::oracle::Oracle;
 use crate::utils::SafeSender;
 use crate::VersionedManifest;
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -131,7 +130,7 @@ impl ManifestWriter {
         );
         executor.add_handler(
             MANIFEST_WRITER_TASK_NAME.to_string(),
-            Box::new(handler),
+            handler,
             commands_rx,
             tokio_handle,
         )?;
@@ -255,8 +254,9 @@ struct ManifestWriterHandler {
     pending_manifest_refreshes: Vec<oneshot::Sender<Result<(), SlateDBError>>>,
 }
 
-#[async_trait]
 impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
+    type Notifier = ManifestWriterNotifier;
+
     fn tickers(&mut self) -> Vec<crate::dispatcher::MessageTickerDef<ManifestWriterCommand>> {
         vec![crate::dispatcher::MessageTickerDef::new(
             self.manifest_poll_interval,
@@ -264,12 +264,12 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
         )]
     }
 
-    fn notifiers(&mut self) -> Vec<Box<dyn crate::dispatcher::Notifier<ManifestWriterCommand>>> {
+    fn notifiers(&mut self) -> Vec<ManifestWriterNotifier> {
         vec![
-            Box::new(DurableSeqNotifier {
+            ManifestWriterNotifier::DurableSeq(DurableSeqNotifier {
                 rx: self.db_status_rx.clone(),
             }),
-            Box::new(L0StallPollNotifier::new(
+            ManifestWriterNotifier::L0StallPoll(L0StallPollNotifier::new(
                 self.l0_stall_rx.clone(),
                 Arc::clone(&self.db.system_clock),
                 self.manifest_poll_interval,
@@ -301,7 +301,7 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
 
     async fn cleanup(
         &mut self,
-        commands: BoxStream<'async_trait, ManifestWriterCommand>,
+        commands: BoxStream<'_, ManifestWriterCommand>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         let mut commands = commands.fuse();
@@ -1164,6 +1164,21 @@ impl PendingCheckpoint {
     }
 }
 
+/// The notifiers of [`ManifestWriterHandler`].
+enum ManifestWriterNotifier {
+    DurableSeq(DurableSeqNotifier),
+    L0StallPoll(L0StallPollNotifier),
+}
+
+impl crate::dispatcher::Notifier<ManifestWriterCommand> for ManifestWriterNotifier {
+    async fn notify(&mut self) -> ManifestWriterCommand {
+        match self {
+            Self::DurableSeq(notifier) => notifier.notify().await,
+            Self::L0StallPoll(notifier) => notifier.notify().await,
+        }
+    }
+}
+
 /// Adapts a [`DbStatus`](crate::db_status::DbStatus) watch into a [Notifier]
 /// that produces [ManifestWriterCommand::DurableSeqAdvanced] whenever the
 /// database status changes (which includes WAL durable sequence advances).
@@ -1171,7 +1186,6 @@ struct DurableSeqNotifier {
     rx: watch::Receiver<crate::db_status::DbStatus>,
 }
 
-#[async_trait]
 impl crate::dispatcher::Notifier<ManifestWriterCommand> for DurableSeqNotifier {
     async fn notify(&mut self) -> ManifestWriterCommand {
         // changed() returns Err only when the sender is dropped. In that case
@@ -1215,7 +1229,6 @@ impl L0StallPollNotifier {
     }
 }
 
-#[async_trait]
 impl crate::dispatcher::Notifier<ManifestWriterCommand> for L0StallPollNotifier {
     async fn notify(&mut self) -> ManifestWriterCommand {
         loop {
