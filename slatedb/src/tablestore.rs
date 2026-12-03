@@ -1,3 +1,4 @@
+use crate::db_cache::CacheKind;
 use std::collections::VecDeque;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
@@ -54,7 +55,7 @@ use tracing::Instrument;
 ///
 /// One bundle keeps the type parameter list short: every type that holds a table store, such
 /// as iterators, readers, and the database, takes a single `T: TableTypes`.
-pub trait TableTypes: Send + Sync + 'static {
+pub trait TableTypes: Clone + Send + Sync + 'static {
     /// The block cache.
     type Cache: DbCache;
     /// The block transformer.
@@ -63,6 +64,12 @@ pub trait TableTypes: Send + Sync + 'static {
 
 /// A [`TableTypes`] with the cache `C` and the block transformer `B`.
 pub struct Tables<C = NoDbCache, B = NoBlockTransformer>(PhantomData<fn() -> (C, B)>);
+
+impl<C, B> Clone for Tables<C, B> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
 
 impl<C: DbCache, B: BlockTransformer> TableTypes for Tables<C, B> {
     type Cache = C;
@@ -479,14 +486,14 @@ impl<T: TableTypes> TableStore<T> {
             // and on the rare foyer-machinery error an insert would likely fail too.
             let fetch = if cache_blocks {
                 cache
-                    .fetch_filter(cache_key.clone(), || {
+                    .fetch(CacheKind::Filter, cache_key.clone(), || {
                         self.read_entry(handle, CacheTarget::Filters, segment.clone())
                     })
                     .await
                     .ok()
             } else {
                 cache
-                    .get_filter(&cache_key)
+                    .get(CacheKind::Filter, &cache_key)
                     .await
                     .unwrap_or(None)
                     .map(CacheFetch::hit)
@@ -538,14 +545,17 @@ impl<T: TableTypes> TableStore<T> {
             // See `read_filters` for the rationale on the fall-through path.
             let entry = if cache_blocks {
                 cache
-                    .fetch_stats(cache_key, || {
+                    .fetch(CacheKind::Stats, cache_key, || {
                         self.read_entry(handle, CacheTarget::Stats, segment.clone())
                     })
                     .await
                     .ok()
                     .map(|fetch| fetch.entry)
             } else {
-                cache.get_stats(&cache_key).await.unwrap_or(None)
+                cache
+                    .get(CacheKind::Stats, &cache_key)
+                    .await
+                    .unwrap_or(None)
             };
             if let Some(stats) = entry.and_then(|e| e.sst_stats()) {
                 return Ok(Some(stats.as_ref().clone()));
@@ -594,14 +604,14 @@ impl<T: TableTypes> TableStore<T> {
             // See `read_filters` for the rationale on the fall-through path.
             let fetch = if cache_blocks {
                 cache
-                    .fetch_index(cache_key, || {
+                    .fetch(CacheKind::Index, cache_key, || {
                         self.read_entry(handle, CacheTarget::Index, segment.clone())
                     })
                     .await
                     .ok()
             } else {
                 cache
-                    .get_index(&cache_key)
+                    .get(CacheKind::Index, &cache_key)
                     .await
                     .unwrap_or(None)
                     .map(CacheFetch::hit)
@@ -862,7 +872,7 @@ impl<T: TableTypes> TableStore<T> {
                 let offset = index.borrow().block_meta().get(block_num).offset();
                 let cache_key: CachedKey = (handle.id, offset).into();
                 let loader = || self.block_entry(handle, index.clone(), block_num, segment.clone());
-                if let Ok(fetch) = cache.fetch_block(cache_key, loader).await {
+                if let Ok(fetch) = cache.fetch(CacheKind::Block, cache_key, loader).await {
                     if let Some(block) = fetch.entry.block() {
                         let (cache_hits, cache_misses) = match fetch.lookup {
                             CacheLookup::Hit => (1, 0),
@@ -882,7 +892,7 @@ impl<T: TableTypes> TableStore<T> {
                 join_all(blocks.clone().map(|block_num| async move {
                     let offset = index_borrow.block_meta().get(block_num).offset();
                     cache
-                        .get_block(&(handle.id, offset).into())
+                        .get(CacheKind::Block, &(handle.id, offset).into())
                         .await
                         .unwrap_or(None)
                         .and_then(|entry| entry.block())
@@ -1335,6 +1345,7 @@ fn slatedb_io_error() -> SlateDBError {
 #[cfg(test)]
 mod tests {
     use crate::config::TracingOptions;
+    use crate::db_cache::CacheKind;
     use crate::db_cache::NoDbCache;
     use crate::read_trace::{ReadTrace, SstTraceLevel};
     use crate::tablestore::TableTypes;
@@ -2016,7 +2027,7 @@ mod tests {
         for i in 0..20 {
             let offset = index.borrow().block_meta().get(i).offset();
             let cached = wrapper
-                .get_block(&(handle.id, offset).into())
+                .get(CacheKind::Block, &(handle.id, offset).into())
                 .await
                 .unwrap_or(None);
             assert!(
@@ -2055,7 +2066,7 @@ mod tests {
         for i in 0..20 {
             let offset = index.borrow().block_meta().get(i).offset();
             let cached = wrapper
-                .get_block(&(handle.id, offset).into())
+                .get(CacheKind::Block, &(handle.id, offset).into())
                 .await
                 .unwrap_or(None);
             assert!(
@@ -2089,7 +2100,7 @@ mod tests {
             let offset = index.borrow().block_meta().get(i).offset();
             assert!(
                 wrapper
-                    .get_block(&(handle.id, offset).into())
+                    .get(CacheKind::Block, &(handle.id, offset).into())
                     .await
                     .unwrap_or(None)
                     .is_some(),
@@ -2180,7 +2191,10 @@ mod tests {
             .await
             .unwrap();
         assert!(meta_cache
-            .get_index(&(handle.id, handle.info.index_offset).into())
+            .get(
+                CacheKind::Index,
+                &(handle.id, handle.info.index_offset).into()
+            )
             .await
             .unwrap()
             .is_none());
@@ -2190,7 +2204,10 @@ mod tests {
             .await
             .unwrap();
         assert!(meta_cache
-            .get_index(&(handle.id, handle.info.index_offset).into())
+            .get(
+                CacheKind::Index,
+                &(handle.id, handle.info.index_offset).into()
+            )
             .await
             .unwrap()
             .is_some());
@@ -2674,7 +2691,10 @@ mod tests {
             .unwrap();
         assert!(!filters.is_empty());
         assert!(meta_cache
-            .get_filter(&(handle.id, handle.info.filter_offset).into())
+            .get(
+                CacheKind::Filter,
+                &(handle.id, handle.info.filter_offset).into()
+            )
             .await
             .unwrap()
             .is_none());
@@ -2684,7 +2704,10 @@ mod tests {
             .await
             .unwrap();
         assert!(meta_cache
-            .get_filter(&(handle.id, handle.info.filter_offset).into())
+            .get(
+                CacheKind::Filter,
+                &(handle.id, handle.info.filter_offset).into()
+            )
             .await
             .unwrap()
             .is_some());
@@ -2741,7 +2764,10 @@ mod tests {
             .unwrap();
         assert!(stats.is_some());
         assert!(meta_cache
-            .get_stats(&(handle.id, handle.info.stats_offset).into())
+            .get(
+                CacheKind::Stats,
+                &(handle.id, handle.info.stats_offset).into()
+            )
             .await
             .unwrap()
             .is_none());
@@ -2751,7 +2777,10 @@ mod tests {
             .await
             .unwrap();
         assert!(meta_cache
-            .get_stats(&(handle.id, handle.info.stats_offset).into())
+            .get(
+                CacheKind::Stats,
+                &(handle.id, handle.info.stats_offset).into()
+            )
             .await
             .unwrap()
             .is_some());
@@ -2806,7 +2835,7 @@ mod tests {
                 .await
                 .unwrap();
             let cached_block = wrapper
-                .get_block(&(id, block_meta.offset()).into())
+                .get(CacheKind::Block, &(id, block_meta.offset()).into())
                 .await
                 .unwrap();
             assert!(cached_block.is_some());
@@ -2849,7 +2878,7 @@ mod tests {
         for i in 0..block_metas.len() {
             let block_meta = block_metas.get(i);
             let cached_block = cache
-                .get_block(&(id, block_meta.offset()).into())
+                .get(CacheKind::Block, &(id, block_meta.offset()).into())
                 .await
                 .unwrap();
             assert!(cached_block.is_none());
@@ -2886,19 +2915,35 @@ mod tests {
         ts.write_sst(&id, &sst, Some(Bytes::new())).await.unwrap();
 
         assert_eq!(
-            cache.get_block(&data_key).await.unwrap().is_some(),
+            cache
+                .get(CacheKind::Block, &data_key)
+                .await
+                .unwrap()
+                .is_some(),
             selected.iter().any(|c| matches!(c, CacheTarget::Data(_)))
         );
         assert_eq!(
-            cache.get_index(&index_key).await.unwrap().is_some(),
+            cache
+                .get(CacheKind::Index, &index_key)
+                .await
+                .unwrap()
+                .is_some(),
             selected.contains(&CacheTarget::Index)
         );
         assert_eq!(
-            cache.get_filter(&filter_key).await.unwrap().is_some(),
+            cache
+                .get(CacheKind::Filter, &filter_key)
+                .await
+                .unwrap()
+                .is_some(),
             selected.contains(&CacheTarget::Filters)
         );
         assert_eq!(
-            cache.get_stats(&stats_key).await.unwrap().is_some(),
+            cache
+                .get(CacheKind::Stats, &stats_key)
+                .await
+                .unwrap()
+                .is_some(),
             selected.contains(&CacheTarget::Stats)
         );
     }
@@ -2928,7 +2973,7 @@ mod tests {
         let start = [first.as_ref(), &[0u8]].concat();
         let handle = ts.write_sst(&id, &sst, Some(Bytes::new())).await.unwrap();
         for key in &block_keys {
-            assert!(cache.get_block(key).await.unwrap().is_some());
+            assert!(cache.get(CacheKind::Block, key).await.unwrap().is_some());
         }
 
         ts.evict_sst_targets_from_cache(
@@ -2941,7 +2986,7 @@ mod tests {
         let cached: Vec<bool> = future::join_all(
             block_keys
                 .iter()
-                .map(|key| async { cache.get_block(key).await.unwrap().is_some() }),
+                .map(|key| async { cache.get(CacheKind::Block, key).await.unwrap().is_some() }),
         )
         .await;
         let expected: Vec<bool> = (0..block_keys.len()).map(|i| i != 1).collect();
@@ -2980,7 +3025,7 @@ mod tests {
         .await;
 
         for key in &block_keys {
-            assert!(cache.get_block(key).await.unwrap().is_some());
+            assert!(cache.get(CacheKind::Block, key).await.unwrap().is_some());
         }
     }
 
@@ -3026,19 +3071,35 @@ mod tests {
             .await;
 
         assert_eq!(
-            cache.get_block(&data_key).await.unwrap().is_none(),
+            cache
+                .get(CacheKind::Block, &data_key)
+                .await
+                .unwrap()
+                .is_none(),
             selected.iter().any(|c| matches!(c, CacheTarget::Data(_)))
         );
         assert_eq!(
-            cache.get_index(&index_key).await.unwrap().is_none(),
+            cache
+                .get(CacheKind::Index, &index_key)
+                .await
+                .unwrap()
+                .is_none(),
             selected.contains(&CacheTarget::Index)
         );
         assert_eq!(
-            cache.get_filter(&filter_key).await.unwrap().is_none(),
+            cache
+                .get(CacheKind::Filter, &filter_key)
+                .await
+                .unwrap()
+                .is_none(),
             selected.contains(&CacheTarget::Filters)
         );
         assert_eq!(
-            cache.get_stats(&stats_key).await.unwrap().is_none(),
+            cache
+                .get(CacheKind::Stats, &stats_key)
+                .await
+                .unwrap()
+                .is_none(),
             selected.contains(&CacheTarget::Stats)
         );
     }
@@ -3078,7 +3139,7 @@ mod tests {
         let filter_key: CachedKey = (id, handle.info.filter_offset).into();
         let stats_key: CachedKey = (id, handle.info.stats_offset).into();
         let index = cache
-            .get_index(&index_key)
+            .get(CacheKind::Index, &index_key)
             .await
             .unwrap()
             .unwrap()
@@ -3086,11 +3147,23 @@ mod tests {
             .unwrap();
 
         assert!(ts.cache().is_some());
-        assert!(cache.get_filter(&filter_key).await.unwrap().is_none());
-        assert!(cache.get_stats(&stats_key).await.unwrap().is_some());
+        assert!(cache
+            .get(CacheKind::Filter, &filter_key)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .get(CacheKind::Stats, &stats_key)
+            .await
+            .unwrap()
+            .is_some());
         for block_meta in index.borrow().block_meta().iter() {
             let data_key: CachedKey = (id, block_meta.offset()).into();
-            assert!(cache.get_block(&data_key).await.unwrap().is_some());
+            assert!(cache
+                .get(CacheKind::Block, &data_key)
+                .await
+                .unwrap()
+                .is_some());
         }
 
         // Delete the SST from the object store and verify that the cache won't
@@ -3137,7 +3210,11 @@ mod tests {
         for (block, expected) in sst.unconsumed_blocks.iter().zip([false, true, true, false]) {
             let data_key: CachedKey = (id, block.offset).into();
             assert_eq!(
-                cache.get_block(&data_key).await.unwrap().is_some(),
+                cache
+                    .get(CacheKind::Block, &data_key)
+                    .await
+                    .unwrap()
+                    .is_some(),
                 expected
             );
         }
@@ -3176,7 +3253,7 @@ mod tests {
 
         let index_key: CachedKey = (id, handle.info.index_offset).into();
         let index = cache
-            .get_index(&index_key)
+            .get(CacheKind::Index, &index_key)
             .await
             .unwrap()
             .unwrap()
@@ -3187,7 +3264,11 @@ mod tests {
         for (i, expected) in [false, true, true, false].into_iter().enumerate() {
             let data_key: CachedKey = (id, block_metas.get(i).offset()).into();
             assert_eq!(
-                cache.get_block(&data_key).await.unwrap().is_some(),
+                cache
+                    .get(CacheKind::Block, &data_key)
+                    .await
+                    .unwrap()
+                    .is_some(),
                 expected
             );
         }
@@ -3218,17 +3299,17 @@ mod tests {
 
         assert_eq!(cache.entry_count(), 2);
         assert!(cache
-            .get_index(&(id, handle.info.index_offset).into())
+            .get(CacheKind::Index, &(id, handle.info.index_offset).into())
             .await
             .unwrap()
             .is_some());
         assert!(cache
-            .get_filter(&(id, handle.info.filter_offset).into())
+            .get(CacheKind::Filter, &(id, handle.info.filter_offset).into())
             .await
             .unwrap()
             .is_some());
         assert!(cache
-            .get_stats(&(id, handle.info.stats_offset).into())
+            .get(CacheKind::Stats, &(id, handle.info.stats_offset).into())
             .await
             .unwrap()
             .is_none());

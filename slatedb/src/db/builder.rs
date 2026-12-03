@@ -210,6 +210,15 @@ pub struct DbBuilder<
     epoch_claim: EpochClaim,
 }
 
+/// The [`DbBuilder`] fields whose types are type parameters, in `retype` order.
+type DbBuilderParts<W, G, WG, F, B, C> = (
+    Option<W>,
+    Option<CompactorBuilder<Path, F>>,
+    Option<GarbageCollectorBuilder<Path, G, WG>>,
+    Option<Arc<B>>,
+    Option<DbCacheAndScope<C>>,
+);
+
 impl<P: Into<Path>> DbBuilder<P> {
     /// Creates a new builder for a database at the given path.
     ///
@@ -309,30 +318,9 @@ impl<
         self,
         wal_writer_init: W2,
     ) -> DbBuilder<P, W2, G, WG, F, B, C> {
-        DbBuilder {
-            path: self.path,
-            settings: self.settings,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            db_cache: self.db_cache,
-            block_cache_policy: self.block_cache_policy,
-            system_clock: self.system_clock,
-            gc_runtime: self.gc_runtime,
-            write_runtime: self.write_runtime,
-            compactor_builder: self.compactor_builder,
-            gc_builder: self.gc_builder,
-            fp_registry: self.fp_registry,
-            seed: self.seed,
-            sst_block_size: self.sst_block_size,
-            sst_block_alignment: self.sst_block_alignment,
-            merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
-            filter_policies: self.filter_policies,
-            metrics_recorder: self.metrics_recorder,
-            segment_extractor: self.segment_extractor,
-            wal_writer_init: Some(wal_writer_init),
-            epoch_claim: self.epoch_claim,
-        }
+        self.retype(|(_, compactor, gc, transformer, cache)| {
+            (Some(wal_writer_init), compactor, gc, transformer, cache)
+        })
     }
 
     /// Sets the cache to use for the database for caching sst blocks
@@ -353,25 +341,43 @@ impl<
         db_cache_id: u64,
     ) -> DbBuilder<P, W, G, WG, F, B, C2> {
         // The caller owns the cache, so Db::close() does not close it.
-        self.replace_db_cache(Some(DbCacheAndScope::new(db_cache, db_cache_id, false)))
+        let db_cache = DbCacheAndScope::new(db_cache, db_cache_id, false);
+        self.retype(|(wal, compactor, gc, transformer, _)| {
+            (wal, compactor, gc, transformer, Some(db_cache))
+        })
     }
 
     /// Changes the cache type with `f`. `f` runs only if a cache is set. The
     /// `db_cache_id` and the cache ownership do not change.
     pub fn map_db_cache<C2: DbCache>(
-        mut self,
+        self,
         f: impl FnOnce(Arc<C>) -> Arc<C2>,
     ) -> DbBuilder<P, W, G, WG, F, B, C2> {
-        let db_cache = self.db_cache.take().map(|db_cache| {
-            DbCacheAndScope::new(f(db_cache.cache), db_cache.db_cache_id, db_cache.owned)
-        });
-        self.replace_db_cache(db_cache)
+        self.retype(|(wal, compactor, gc, transformer, cache)| {
+            (wal, compactor, gc, transformer, cache.map(|c| c.map(f)))
+        })
     }
 
-    fn replace_db_cache<C2: DbCache>(
+    /// Rebuilds the builder with new values for the fields whose types are type parameters.
+    fn retype<W2, G2, WG2, F2, B2, C2>(
         self,
-        db_cache: Option<DbCacheAndScope<C2>>,
-    ) -> DbBuilder<P, W, G, WG, F, B, C2> {
+        f: impl FnOnce(DbBuilderParts<W, G, WG, F, B, C>) -> DbBuilderParts<W2, G2, WG2, F2, B2, C2>,
+    ) -> DbBuilder<P, W2, G2, WG2, F2, B2, C2>
+    where
+        W2: wal::WriterInit,
+        G2: GcFilter,
+        WG2: WalGc,
+        F2: CompactionFilterSupplier,
+        B2: BlockTransformer,
+        C2: DbCache,
+    {
+        let (wal_writer_init, compactor_builder, gc_builder, block_transformer, db_cache) = f((
+            self.wal_writer_init,
+            self.compactor_builder,
+            self.gc_builder,
+            self.block_transformer,
+            self.db_cache,
+        ));
         DbBuilder {
             path: self.path,
             settings: self.settings,
@@ -382,18 +388,18 @@ impl<
             system_clock: self.system_clock,
             gc_runtime: self.gc_runtime,
             write_runtime: self.write_runtime,
-            compactor_builder: self.compactor_builder,
-            gc_builder: self.gc_builder,
+            compactor_builder,
+            gc_builder,
             fp_registry: self.fp_registry,
             seed: self.seed,
             sst_block_size: self.sst_block_size,
             sst_block_alignment: self.sst_block_alignment,
             merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
+            block_transformer,
             filter_policies: self.filter_policies,
             metrics_recorder: self.metrics_recorder,
             segment_extractor: self.segment_extractor,
-            wal_writer_init: self.wal_writer_init,
+            wal_writer_init,
             epoch_claim: self.epoch_claim,
         }
     }
@@ -448,30 +454,10 @@ impl<
         self,
         compactor_builder: CompactorBuilder<P, F2>,
     ) -> DbBuilder<P, W, G, WG, F2, B, C> {
-        DbBuilder {
-            path: self.path,
-            settings: self.settings,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            db_cache: self.db_cache,
-            block_cache_policy: self.block_cache_policy,
-            system_clock: self.system_clock,
-            gc_runtime: self.gc_runtime,
-            write_runtime: self.write_runtime,
-            compactor_builder: Some(compactor_builder.into_path_builder()),
-            gc_builder: self.gc_builder,
-            fp_registry: self.fp_registry,
-            seed: self.seed,
-            sst_block_size: self.sst_block_size,
-            sst_block_alignment: self.sst_block_alignment,
-            merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
-            filter_policies: self.filter_policies,
-            metrics_recorder: self.metrics_recorder,
-            segment_extractor: self.segment_extractor,
-            wal_writer_init: self.wal_writer_init,
-            epoch_claim: self.epoch_claim,
-        }
+        let compactor_builder = compactor_builder.into_path_builder();
+        self.retype(|(wal, _, gc, transformer, cache)| {
+            (wal, Some(compactor_builder), gc, transformer, cache)
+        })
     }
 
     /// Sets a custom GarbageCollectorBuilder for garbage collection.
@@ -484,30 +470,10 @@ impl<
         self,
         gc_builder: GarbageCollectorBuilder<P, G2, WG2>,
     ) -> DbBuilder<P, W, G2, WG2, F, B, C> {
-        DbBuilder {
-            path: self.path,
-            settings: self.settings,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            db_cache: self.db_cache,
-            block_cache_policy: self.block_cache_policy,
-            system_clock: self.system_clock,
-            gc_runtime: self.gc_runtime,
-            write_runtime: self.write_runtime,
-            compactor_builder: self.compactor_builder,
-            gc_builder: Some(gc_builder.into_path_builder()),
-            fp_registry: self.fp_registry,
-            seed: self.seed,
-            sst_block_size: self.sst_block_size,
-            sst_block_alignment: self.sst_block_alignment,
-            merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
-            filter_policies: self.filter_policies,
-            metrics_recorder: self.metrics_recorder,
-            segment_extractor: self.segment_extractor,
-            wal_writer_init: self.wal_writer_init,
-            epoch_claim: self.epoch_claim,
-        }
+        let gc_builder = gc_builder.into_path_builder();
+        self.retype(|(wal, compactor, _, transformer, cache)| {
+            (wal, compactor, Some(gc_builder), transformer, cache)
+        })
     }
 
     /// Sets the metrics recorder to use for the database.
@@ -609,46 +575,19 @@ impl<
         self,
         block_transformer: Arc<B2>,
     ) -> DbBuilder<P, W, G, WG, F, B2, C> {
-        self.replace_block_transformer(Some(block_transformer))
+        self.retype(|(wal, compactor, gc, _, cache)| {
+            (wal, compactor, gc, Some(block_transformer), cache)
+        })
     }
 
     /// Changes the block transformer type with `f`. `f` runs only if a transformer is set.
     pub fn map_block_transformer<B2: BlockTransformer>(
-        mut self,
+        self,
         f: impl FnOnce(Arc<B>) -> Arc<B2>,
     ) -> DbBuilder<P, W, G, WG, F, B2, C> {
-        let block_transformer = self.block_transformer.take().map(f);
-        self.replace_block_transformer(block_transformer)
-    }
-
-    fn replace_block_transformer<B2: BlockTransformer>(
-        self,
-        block_transformer: Option<Arc<B2>>,
-    ) -> DbBuilder<P, W, G, WG, F, B2, C> {
-        DbBuilder {
-            path: self.path,
-            settings: self.settings,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            db_cache: self.db_cache,
-            block_cache_policy: self.block_cache_policy,
-            system_clock: self.system_clock,
-            gc_runtime: self.gc_runtime,
-            write_runtime: self.write_runtime,
-            compactor_builder: self.compactor_builder,
-            gc_builder: self.gc_builder,
-            fp_registry: self.fp_registry,
-            seed: self.seed,
-            sst_block_size: self.sst_block_size,
-            sst_block_alignment: self.sst_block_alignment,
-            merge_operator: self.merge_operator,
-            block_transformer,
-            filter_policies: self.filter_policies,
-            metrics_recorder: self.metrics_recorder,
-            segment_extractor: self.segment_extractor,
-            wal_writer_init: self.wal_writer_init,
-            epoch_claim: self.epoch_claim,
-        }
+        self.retype(|(wal, compactor, gc, transformer, cache)| {
+            (wal, compactor, gc, transformer.map(f), cache)
+        })
     }
 
     /// Sets the filter policies used for SST filter construction and evaluation.
@@ -1065,6 +1004,9 @@ impl<
     }
 }
 
+/// The [`AdminBuilder`] fields whose types are type parameters, in `retype` order.
+type AdminBuilderParts<A, F, B> = (Option<Arc<A>>, Option<Arc<F>>, Option<Arc<B>>);
+
 /// Builder for creating new Admin instances.
 ///
 /// This provides a fluent API for configuring an Admin object.
@@ -1134,22 +1076,35 @@ impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier, B: BlockTransforme
         self
     }
 
-    /// Sets the WAL admin API implementation to use for admin operations like db deletion
-    /// and cloning. Users should set this if using a custom WAL implementation.
-    pub fn with_wal_admin<A2: WalAdmin>(self, wal_admin: Arc<A2>) -> AdminBuilder<P, A2, F, B> {
+    /// Rebuilds the builder with new values for the fields whose types are type parameters.
+    fn retype<A2: WalAdmin, F2: CompactionFilterSupplier, B2: BlockTransformer>(
+        self,
+        f: impl FnOnce(AdminBuilderParts<A, F, B>) -> AdminBuilderParts<A2, F2, B2>,
+    ) -> AdminBuilder<P, A2, F2, B2> {
+        let (wal_admin, compaction_filter_supplier, block_transformer) = f((
+            self.wal_admin,
+            self.compaction_filter_supplier,
+            self.block_transformer,
+        ));
         AdminBuilder {
             path: self.path,
             main_object_store: self.main_object_store,
             wal_object_store: self.wal_object_store,
-            wal_admin: Some(wal_admin),
+            wal_admin,
             system_clock: self.system_clock,
             rand: self.rand,
             metrics_recorder: self.metrics_recorder,
             object_store_max_retries: self.object_store_max_retries,
-            compaction_filter_supplier: self.compaction_filter_supplier,
+            compaction_filter_supplier,
             merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
+            block_transformer,
         }
+    }
+
+    /// Sets the WAL admin API implementation to use for admin operations like db deletion
+    /// and cloning. Users should set this if using a custom WAL implementation.
+    pub fn with_wal_admin<A2: WalAdmin>(self, wal_admin: Arc<A2>) -> AdminBuilder<P, A2, F, B> {
+        self.retype(|(_, filter, transformer)| (Some(wal_admin), filter, transformer))
     }
 
     /// Sets the random number generator to use for randomness.
@@ -1175,19 +1130,7 @@ impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier, B: BlockTransforme
         self,
         supplier: Arc<F2>,
     ) -> AdminBuilder<P, A, F2, B> {
-        AdminBuilder {
-            path: self.path,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            wal_admin: self.wal_admin,
-            system_clock: self.system_clock,
-            rand: self.rand,
-            metrics_recorder: self.metrics_recorder,
-            object_store_max_retries: self.object_store_max_retries,
-            compaction_filter_supplier: Some(supplier),
-            merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
-        }
+        self.retype(|(admin, _, transformer)| (admin, Some(supplier), transformer))
     }
 
     /// Sets the merge operator to use when running a compactor.
@@ -1202,19 +1145,7 @@ impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier, B: BlockTransforme
         self,
         block_transformer: Arc<B2>,
     ) -> AdminBuilder<P, A, F, B2> {
-        AdminBuilder {
-            path: self.path,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            wal_admin: self.wal_admin,
-            system_clock: self.system_clock,
-            rand: self.rand,
-            metrics_recorder: self.metrics_recorder,
-            object_store_max_retries: self.object_store_max_retries,
-            compaction_filter_supplier: self.compaction_filter_supplier,
-            merge_operator: self.merge_operator,
-            block_transformer: Some(block_transformer),
-        }
+        self.retype(|(admin, filter, _)| (admin, filter, Some(block_transformer)))
     }
 
     /// Builds and returns an Admin instance.
@@ -1265,6 +1196,9 @@ impl<P: Into<Path>, A: WalAdmin, F: CompactionFilterSupplier, B: BlockTransforme
         }
     }
 }
+
+/// The [`GarbageCollectorBuilder`] fields whose types are type parameters, in `retype` order.
+type GarbageCollectorBuilderParts<G, WG> = (Option<Arc<WG>>, Option<Arc<G>>);
 
 /// Builder for creating new GarbageCollector instances.
 ///
@@ -1333,6 +1267,25 @@ impl<P: Into<Path>, G: GcFilter, WG: WalGc> GarbageCollectorBuilder<P, G, WG> {
         self
     }
 
+    /// Rebuilds the builder with new values for the fields whose types are type parameters.
+    fn retype<G2: GcFilter, WG2: WalGc>(
+        self,
+        f: impl FnOnce(GarbageCollectorBuilderParts<G, WG>) -> GarbageCollectorBuilderParts<G2, WG2>,
+    ) -> GarbageCollectorBuilder<P, G2, WG2> {
+        let (wal_gc, gc_filter) = f((self.wal_gc, self.gc_filter));
+        GarbageCollectorBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            wal_gc,
+            options: self.options,
+            gc_filter,
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            rand: self.rand,
+        }
+    }
+
     /// Sets a garbage-collection filter for deletion candidates.
     ///
     /// The filter receives objects that SlateDB has already determined are
@@ -1341,17 +1294,7 @@ impl<P: Into<Path>, G: GcFilter, WG: WalGc> GarbageCollectorBuilder<P, G, WG> {
         self,
         gc_filter: Arc<G2>,
     ) -> GarbageCollectorBuilder<P, G2, WG> {
-        GarbageCollectorBuilder {
-            path: self.path,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            wal_gc: self.wal_gc,
-            options: self.options,
-            gc_filter: Some(gc_filter),
-            metrics_recorder: self.metrics_recorder,
-            system_clock: self.system_clock,
-            rand: self.rand,
-        }
+        self.retype(|(wal_gc, _)| (wal_gc, Some(gc_filter)))
     }
 
     /// Sets a user-provided metrics recorder for the garbage collector.
@@ -1379,17 +1322,7 @@ impl<P: Into<Path>, G: GcFilter, WG: WalGc> GarbageCollectorBuilder<P, G, WG> {
     }
 
     pub fn with_wal_gc<WG2: WalGc>(self, wal_gc: Arc<WG2>) -> GarbageCollectorBuilder<P, G, WG2> {
-        GarbageCollectorBuilder {
-            path: self.path,
-            main_object_store: self.main_object_store,
-            wal_object_store: self.wal_object_store,
-            wal_gc: Some(wal_gc),
-            options: self.options,
-            gc_filter: self.gc_filter,
-            metrics_recorder: self.metrics_recorder,
-            system_clock: self.system_clock,
-            rand: self.rand,
-        }
+        self.retype(|(_, filter)| (Some(wal_gc), filter))
     }
 
     /// Builds a GarbageCollector using pre-existing stores (used by DbBuilder).
@@ -1498,6 +1431,9 @@ pub(crate) struct CompactorHandlers {
         async_channel::Receiver<WorkerMessage>,
     )>,
 }
+
+/// The [`CompactorBuilder`] fields whose types are type parameters, in `retype` order.
+type CompactorBuilderParts<F, B> = (Option<Arc<F>>, Option<Arc<B>>);
 
 /// Builder for creating new Compactor instances.
 ///
@@ -1641,11 +1577,13 @@ impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer> CompactorB
         self
     }
 
-    /// Sets the block transformer to use for the compactor.
-    pub fn with_block_transformer<B2: BlockTransformer>(
+    /// Rebuilds the builder with new values for the fields whose types are type parameters.
+    fn retype<F2: CompactionFilterSupplier, B2: BlockTransformer>(
         self,
-        block_transformer: Arc<B2>,
-    ) -> CompactorBuilder<P, F, B2> {
+        f: impl FnOnce(CompactorBuilderParts<F, B>) -> CompactorBuilderParts<F2, B2>,
+    ) -> CompactorBuilder<P, F2, B2> {
+        let (compaction_filter_supplier, block_transformer) =
+            f((self.compaction_filter_supplier, self.block_transformer));
         CompactorBuilder {
             path: self.path,
             main_object_store: self.main_object_store,
@@ -1659,12 +1597,20 @@ impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer> CompactorB
             closed_result: self.closed_result,
             merge_operator: self.merge_operator,
             fp_registry: self.fp_registry,
-            block_transformer: Some(block_transformer),
+            block_transformer,
             filter_policies: self.filter_policies,
             sst_block_size: self.sst_block_size,
             sst_block_alignment: self.sst_block_alignment,
-            compaction_filter_supplier: self.compaction_filter_supplier,
+            compaction_filter_supplier,
         }
+    }
+
+    /// Sets the block transformer to use for the compactor.
+    pub fn with_block_transformer<B2: BlockTransformer>(
+        self,
+        block_transformer: Arc<B2>,
+    ) -> CompactorBuilder<P, F, B2> {
+        self.retype(|(filter, _)| (filter, Some(block_transformer)))
     }
 
     /// Sets `block_transformer` without changing the builder type.
@@ -1707,25 +1653,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer> CompactorB
         self,
         supplier: Arc<F2>,
     ) -> CompactorBuilder<P, F2, B> {
-        CompactorBuilder {
-            path: self.path,
-            main_object_store: self.main_object_store,
-            compaction_runtime: self.compaction_runtime,
-            options: self.options,
-            scheduler_supplier: self.scheduler_supplier,
-            expected_epoch: self.expected_epoch,
-            rand: self.rand,
-            metrics_recorder: self.metrics_recorder,
-            system_clock: self.system_clock,
-            closed_result: self.closed_result,
-            merge_operator: self.merge_operator,
-            fp_registry: self.fp_registry,
-            block_transformer: self.block_transformer,
-            filter_policies: self.filter_policies,
-            sst_block_size: self.sst_block_size,
-            sst_block_alignment: self.sst_block_alignment,
-            compaction_filter_supplier: Some(supplier),
-        }
+        self.retype(|(_, transformer)| (Some(supplier), transformer))
     }
 
     /// Sets `compaction_filter_supplier` without changing the builder type.
@@ -1867,6 +1795,9 @@ impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer> CompactorB
     }
 }
 
+/// The [`CompactionWorkerBuilder`] fields whose types are type parameters, in `retype` order.
+type CompactionWorkerBuilderParts<F, B> = (Option<Arc<F>>, Option<Arc<B>>);
+
 /// Builder for [`CompactionWorker`].
 ///
 /// Mirrors `CompactorBuilder`: the user supplies a DB path and object store,
@@ -1952,6 +1883,31 @@ impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer>
         self
     }
 
+    /// Rebuilds the builder with new values for the fields whose types are type parameters.
+    fn retype<F2: CompactionFilterSupplier, B2: BlockTransformer>(
+        self,
+        f: impl FnOnce(CompactionWorkerBuilderParts<F, B>) -> CompactionWorkerBuilderParts<F2, B2>,
+    ) -> CompactionWorkerBuilder<P, F2, B2> {
+        let (compaction_filter_supplier, block_transformer) =
+            f((self.compaction_filter_supplier, self.block_transformer));
+        CompactionWorkerBuilder {
+            path: self.path,
+            main_object_store: self.main_object_store,
+            worker_runtime: self.worker_runtime,
+            options: self.options,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+            system_clock: self.system_clock,
+            merge_operator: self.merge_operator,
+            fp_registry: self.fp_registry,
+            block_transformer,
+            filter_policies: self.filter_policies,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            compaction_filter_supplier,
+        }
+    }
+
     /// Sets the block transformer the worker uses when reading and rewriting
     /// SSTs during compaction.
     ///
@@ -1963,22 +1919,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer>
         self,
         block_transformer: Arc<B2>,
     ) -> CompactionWorkerBuilder<P, F, B2> {
-        CompactionWorkerBuilder {
-            path: self.path,
-            main_object_store: self.main_object_store,
-            worker_runtime: self.worker_runtime,
-            options: self.options,
-            rand: self.rand,
-            metrics_recorder: self.metrics_recorder,
-            system_clock: self.system_clock,
-            merge_operator: self.merge_operator,
-            fp_registry: self.fp_registry,
-            block_transformer: Some(block_transformer),
-            filter_policies: self.filter_policies,
-            sst_block_size: self.sst_block_size,
-            sst_block_alignment: self.sst_block_alignment,
-            compaction_filter_supplier: self.compaction_filter_supplier,
-        }
+        self.retype(|(filter, _)| (filter, Some(block_transformer)))
     }
 
     /// Sets `block_transformer` without changing the builder type.
@@ -2023,22 +1964,7 @@ impl<P: Into<Path>, F: CompactionFilterSupplier, B: BlockTransformer>
         self,
         supplier: Arc<F2>,
     ) -> CompactionWorkerBuilder<P, F2, B> {
-        CompactionWorkerBuilder {
-            path: self.path,
-            main_object_store: self.main_object_store,
-            worker_runtime: self.worker_runtime,
-            options: self.options,
-            rand: self.rand,
-            metrics_recorder: self.metrics_recorder,
-            system_clock: self.system_clock,
-            merge_operator: self.merge_operator,
-            fp_registry: self.fp_registry,
-            block_transformer: self.block_transformer,
-            filter_policies: self.filter_policies,
-            sst_block_size: self.sst_block_size,
-            sst_block_alignment: self.sst_block_alignment,
-            compaction_filter_supplier: Some(supplier),
-        }
+        self.retype(|(_, transformer)| (Some(supplier), transformer))
     }
 
     /// Sets `compaction_filter_supplier` without changing the builder type.
@@ -2207,6 +2133,9 @@ pub struct DbReaderBuilder<
     metrics_recorder: Arc<dyn MetricsRecorder>,
 }
 
+/// The [`DbReaderBuilder`] fields whose types are type parameters, in `retype` order.
+type DbReaderBuilderParts<R, B, C> = (Option<Arc<R>>, Option<Arc<B>>, Option<DbCacheAndScope<C>>);
+
 impl<P: Into<Path>> DbReaderBuilder<P> {
     /// Creates a new DbReaderBuilder with the given path and object store.
     pub fn new(path: P, object_store: Arc<dyn ObjectStore>) -> Self {
@@ -2251,22 +2180,7 @@ impl<P: Into<Path>, R: wal::WalReader, B: BlockTransformer, C: DbCache>
         self,
         wal_reader: Arc<R2>,
     ) -> DbReaderBuilder<P, R2, B, C> {
-        DbReaderBuilder {
-            path: self.path,
-            object_store: self.object_store,
-            wal_object_store: self.wal_object_store,
-            wal_reader: Some(wal_reader),
-            db_cache: self.db_cache,
-            mode: self.mode,
-            merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
-            filter_policies: self.filter_policies,
-            segment_extractor: self.segment_extractor,
-            options: self.options,
-            system_clock: self.system_clock,
-            rand: self.rand,
-            metrics_recorder: self.metrics_recorder,
-        }
+        self.retype(|(_, transformer, cache)| (Some(wal_reader), transformer, cache))
     }
 
     /// Sets the merge operator to use when reading merge operands.
@@ -2312,34 +2226,35 @@ impl<P: Into<Path>, R: wal::WalReader, B: BlockTransformer, C: DbCache>
         db_cache_id: u64,
     ) -> DbReaderBuilder<P, R, B, C2> {
         // The caller owns the cache, so DbReader::close() does not close it.
-        self.replace_db_cache(Some(DbCacheAndScope::new(db_cache, db_cache_id, false)))
+        let db_cache = DbCacheAndScope::new(db_cache, db_cache_id, false);
+        self.retype(|(wal, transformer, _)| (wal, transformer, Some(db_cache)))
     }
 
     /// Changes the cache type with `f`. `f` runs only if a cache is set. The
     /// `db_cache_id` and the cache ownership do not change.
     pub fn map_db_cache<C2: DbCache>(
-        mut self,
+        self,
         f: impl FnOnce(Arc<C>) -> Arc<C2>,
     ) -> DbReaderBuilder<P, R, B, C2> {
-        let db_cache = self.db_cache.take().map(|db_cache| {
-            DbCacheAndScope::new(f(db_cache.cache), db_cache.db_cache_id, db_cache.owned)
-        });
-        self.replace_db_cache(db_cache)
+        self.retype(|(wal, transformer, cache)| (wal, transformer, cache.map(|c| c.map(f))))
     }
 
-    fn replace_db_cache<C2: DbCache>(
+    /// Rebuilds the builder with new values for the fields whose types are type parameters.
+    fn retype<R2: wal::WalReader, B2: BlockTransformer, C2: DbCache>(
         self,
-        db_cache: Option<DbCacheAndScope<C2>>,
-    ) -> DbReaderBuilder<P, R, B, C2> {
+        f: impl FnOnce(DbReaderBuilderParts<R, B, C>) -> DbReaderBuilderParts<R2, B2, C2>,
+    ) -> DbReaderBuilder<P, R2, B2, C2> {
+        let (wal_reader, block_transformer, db_cache) =
+            f((self.wal_reader, self.block_transformer, self.db_cache));
         DbReaderBuilder {
             path: self.path,
             object_store: self.object_store,
             wal_object_store: self.wal_object_store,
-            wal_reader: self.wal_reader,
+            wal_reader,
             db_cache,
             mode: self.mode,
             merge_operator: self.merge_operator,
-            block_transformer: self.block_transformer,
+            block_transformer,
             filter_policies: self.filter_policies,
             segment_extractor: self.segment_extractor,
             options: self.options,
@@ -2395,38 +2310,15 @@ impl<P: Into<Path>, R: wal::WalReader, B: BlockTransformer, C: DbCache>
         self,
         block_transformer: Arc<B2>,
     ) -> DbReaderBuilder<P, R, B2, C> {
-        self.replace_block_transformer(Some(block_transformer))
+        self.retype(|(wal, _, cache)| (wal, Some(block_transformer), cache))
     }
 
     /// Changes the block transformer type with `f`. `f` runs only if a transformer is set.
     pub fn map_block_transformer<B2: BlockTransformer>(
-        mut self,
+        self,
         f: impl FnOnce(Arc<B>) -> Arc<B2>,
     ) -> DbReaderBuilder<P, R, B2, C> {
-        let block_transformer = self.block_transformer.take().map(f);
-        self.replace_block_transformer(block_transformer)
-    }
-
-    fn replace_block_transformer<B2: BlockTransformer>(
-        self,
-        block_transformer: Option<Arc<B2>>,
-    ) -> DbReaderBuilder<P, R, B2, C> {
-        DbReaderBuilder {
-            path: self.path,
-            object_store: self.object_store,
-            wal_object_store: self.wal_object_store,
-            wal_reader: self.wal_reader,
-            db_cache: self.db_cache,
-            mode: self.mode,
-            merge_operator: self.merge_operator,
-            block_transformer,
-            filter_policies: self.filter_policies,
-            segment_extractor: self.segment_extractor,
-            options: self.options,
-            system_clock: self.system_clock,
-            rand: self.rand,
-            metrics_recorder: self.metrics_recorder,
-        }
+        self.retype(|(wal, transformer, cache)| (wal, transformer.map(f), cache))
     }
 
     /// Sets the filter policies used when decoding SST filter blocks.
@@ -2566,7 +2458,7 @@ fn default_filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
 
 fn default_db_cache() -> Option<DbCacheAndScope<DefaultDbCache>> {
     Some(DbCacheAndScope::new(
-        Arc::new(DefaultDbCache::new()),
+        Arc::new(crate::db_cache::new_default_db_cache()),
         0,
         true,
     ))

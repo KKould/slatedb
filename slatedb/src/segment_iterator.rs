@@ -24,6 +24,7 @@ use crate::utils::build_concurrent;
 /// selected segment in [`Self::for_segment`] before building each child. The
 /// get path binds its single selected segment before constructing its L0 and
 /// sorted-run point iterators.
+#[derive(Clone)]
 pub(crate) struct SegmentScanContext<TT: TableTypes = Tables> {
     pub(crate) table_store: Arc<TableStore<TT>>,
     pub(crate) range: BytesRange,
@@ -47,20 +48,6 @@ pub(crate) struct SegmentScanContext<TT: TableTypes = Tables> {
     /// Stats for range-query sorted runs.
     pub(crate) db_stats: DbStats,
     pub(crate) read_trace: ReadTrace,
-}
-
-impl<TT: TableTypes> Clone for SegmentScanContext<TT> {
-    fn clone(&self) -> Self {
-        Self {
-            table_store: self.table_store.clone(),
-            range: self.range.clone(),
-            sst_iter_options: self.sst_iter_options.clone(),
-            max_parallel: self.max_parallel,
-            point_lookup_stats: self.point_lookup_stats.clone(),
-            db_stats: self.db_stats.clone(),
-            read_trace: self.read_trace.clone(),
-        }
-    }
 }
 
 impl<TT: TableTypes> SegmentScanContext<TT> {

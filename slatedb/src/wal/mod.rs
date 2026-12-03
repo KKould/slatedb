@@ -260,10 +260,9 @@ pub trait WalWriter: Send {
     ///
     /// The returned future completes when all rows appended before the call are durable, or
     /// returns the flush error.
-    fn request_flush(&mut self) -> impl Future<Output = Result<FlushResultFuture, WalError>> + Send
-    where
-        Self: Send,
-    {
+    fn request_flush(
+        &mut self,
+    ) -> impl Future<Output = Result<FlushResultFuture, WalError>> + Send {
         async move { Ok(self.flush().await?.completion) }
     }
 
@@ -580,6 +579,16 @@ impl WalAdmin for NoCustomWal {
     }
 }
 
+/// Calls `$body` with `$x` bound to the value inside either variant of an [`EitherWal`].
+macro_rules! either {
+    ($self:expr, $x:ident => $body:expr) => {
+        match $self {
+            EitherWal::Default($x) => $body,
+            EitherWal::Custom($x) => $body,
+        }
+    };
+}
+
 /// A WAL component that is either SlateDB's default implementation or a custom one. Each call
 /// matches on the variant, so both sides use static dispatch.
 #[derive(Clone)]
@@ -626,10 +635,7 @@ impl<D: WalAdmin, C: WalAdmin> WalAdmin for EitherWal<D, C> {
     }
 
     async fn delete_wal(&self, path: &Path, dry_run: bool) -> Result<Vec<String>, WalError> {
-        match self {
-            Self::Default(a) => a.delete_wal(path, dry_run).await,
-            Self::Custom(a) => a.delete_wal(path, dry_run).await,
-        }
+        either!(self, a => a.delete_wal(path, dry_run).await)
     }
 
     async fn is_empty(
@@ -638,16 +644,7 @@ impl<D: WalAdmin, C: WalAdmin> WalAdmin for EitherWal<D, C> {
         replay_after_wal_id: u64,
         wal_id_last_seen: u64,
     ) -> Result<bool, WalError> {
-        match self {
-            Self::Default(a) => {
-                a.is_empty(path, replay_after_wal_id, wal_id_last_seen)
-                    .await
-            }
-            Self::Custom(a) => {
-                a.is_empty(path, replay_after_wal_id, wal_id_last_seen)
-                    .await
-            }
-        }
+        either!(self, a => a.is_empty(path, replay_after_wal_id, wal_id_last_seen) .await)
     }
 
     async fn clone_wal(
@@ -656,70 +653,43 @@ impl<D: WalAdmin, C: WalAdmin> WalAdmin for EitherWal<D, C> {
         from_manifest: VersionedManifest,
         to_path: &Path,
     ) -> Result<(u64, u64), WalError> {
-        match self {
-            Self::Default(a) => a.clone_wal(from_path, from_manifest, to_path).await,
-            Self::Custom(a) => a.clone_wal(from_path, from_manifest, to_path).await,
-        }
+        either!(self, a => a.clone_wal(from_path, from_manifest, to_path).await)
     }
 }
 
 impl<D: WalWriter, C: WalWriter> WalWriter for EitherWal<D, C> {
     async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError> {
-        match self {
-            Self::Default(w) => w.append(write_batch).await,
-            Self::Custom(w) => w.append(write_batch).await,
-        }
+        either!(self, w => w.append(write_batch).await)
     }
 
     async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
-        match self {
-            Self::Default(w) => w.flush().await,
-            Self::Custom(w) => w.flush().await,
-        }
+        either!(self, w => w.flush().await)
     }
 
     async fn request_flush(&mut self) -> Result<FlushResultFuture, WalError> {
-        match self {
-            Self::Default(w) => w.request_flush().await,
-            Self::Custom(w) => w.request_flush().await,
-        }
+        either!(self, w => w.request_flush().await)
     }
 
     fn should_flush_memtable(&self, replay_after_wal_id: u64) -> bool {
-        match self {
-            Self::Default(w) => w.should_flush_memtable(replay_after_wal_id),
-            Self::Custom(w) => w.should_flush_memtable(replay_after_wal_id),
-        }
+        either!(self, w => w.should_flush_memtable(replay_after_wal_id))
     }
 
     fn observer(&self) -> Box<dyn WalObserver> {
-        match self {
-            Self::Default(w) => w.observer(),
-            Self::Custom(w) => w.observer(),
-        }
+        either!(self, w => w.observer())
     }
 
     fn status(&self) -> Result<WalStatus, WalStatus> {
-        match self {
-            Self::Default(w) => w.status(),
-            Self::Custom(w) => w.status(),
-        }
+        either!(self, w => w.status())
     }
 
     async fn close(&mut self) -> Result<(), WalError> {
-        match self {
-            Self::Default(w) => w.close().await,
-            Self::Custom(w) => w.close().await,
-        }
+        either!(self, w => w.close().await)
     }
 }
 
 impl<D: WalIterator, C: WalIterator> WalIterator for EitherWal<D, C> {
     async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
-        match self {
-            Self::Default(i) => i.next().await,
-            Self::Custom(i) => i.next().await,
-        }
+        either!(self, i => i.next().await)
     }
 }
 
@@ -734,10 +704,7 @@ impl<D: WalReader, C: WalReader> WalReader for EitherWal<D, C> {
     }
 
     async fn last_wal_file_id(&self, replay_after_wal_id: u64) -> Result<u64, WalError> {
-        match self {
-            Self::Default(r) => r.last_wal_file_id(replay_after_wal_id).await,
-            Self::Custom(r) => r.last_wal_file_id(replay_after_wal_id).await,
-        }
+        either!(self, r => r.last_wal_file_id(replay_after_wal_id).await)
     }
 }
 
@@ -748,10 +715,7 @@ impl<D: WalGc, C: WalGc> WalGc for EitherWal<D, C> {
         min_age: Duration,
         dry_run: bool,
     ) -> Result<(), WalError> {
-        match self {
-            Self::Default(g) => g.collect(referenced_ranges, min_age, dry_run).await,
-            Self::Custom(g) => g.collect(referenced_ranges, min_age, dry_run).await,
-        }
+        either!(self, g => g.collect(referenced_ranges, min_age, dry_run).await)
     }
 }
 

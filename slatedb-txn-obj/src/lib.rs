@@ -720,10 +720,7 @@ pub trait SequencedStorageProtocol<T: Send + Sync>: BoundaryObject {
     fn delete(
         &self,
         id: MonotonicId,
-    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send
-    where
-        Self: Sync,
-    {
+    ) -> impl Future<Output = Result<(), TransactionalObjectError>> + Send {
         async move {
             match self.check(id).await {
                 Ok(()) => Err(TransactionalObjectError::InvalidObjectState),

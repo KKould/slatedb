@@ -572,18 +572,10 @@ impl<TT: TableTypes> DbInner<TT> {
 pub type Db<C = crate::db_cache::DefaultDbCache, B = crate::format::sst::NoBlockTransformer> =
     DbImpl<crate::tablestore::Tables<crate::db_cache::DbCacheWrapper<C>, B>>;
 
+#[derive(Clone)]
 pub struct DbImpl<TT: TableTypes = DefaultTables> {
     pub(crate) inner: Arc<DbInner<TT>>,
     task_executor: Arc<MessageHandlerExecutor>,
-}
-
-impl<TT: TableTypes> Clone for DbImpl<TT> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            task_executor: self.task_executor.clone(),
-        }
-    }
 }
 
 impl DbImpl {
@@ -12496,7 +12488,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_close_does_not_kill_shared_hybrid_cache() {
         use crate::db_cache::foyer_hybrid::FoyerHybridCache;
-        use crate::db_cache::{CachedEntry, CachedKey, DbCache};
+        use crate::db_cache::{CacheKind, CachedEntry, CachedKey, DbCache};
         use crate::db_state::SsTableId;
         use crate::format::sst::BlockBuilder;
         use foyer::{
@@ -12599,7 +12591,7 @@ mod tests {
         let reopened = open_shared_cache(cache_dir.path()).await;
         let mut found = 0;
         for k in &keys {
-            if reopened.get_block(k).await.unwrap().is_some() {
+            if reopened.get(CacheKind::Block, k).await.unwrap().is_some() {
                 found += 1;
             }
         }

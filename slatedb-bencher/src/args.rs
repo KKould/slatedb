@@ -13,7 +13,7 @@ use slatedb::{
     db_cache::{
         foyer::{FoyerCache, FoyerCacheOptions},
         foyer_hybrid::FoyerHybridCache,
-        CacheFetch, CacheLoadFuture, CachedEntry, CachedKey, DbCache, SplitCache,
+        CachedEntry, SplitCache,
     },
     Error, IsolationLevel,
 };
@@ -215,125 +215,11 @@ async fn hybrid_cache(memory_bytes: u64, dir: &Path, disk_bytes: u64) -> Arc<Ben
 /// The cache that the bencher passes to the database.
 pub(crate) type BenchDbCache = SplitCache<BenchCache, BenchCache>;
 
-/// A block or metadata cache that the arguments select.
-pub(crate) enum BenchCache {
-    Foyer(FoyerCache),
-    Hybrid(FoyerHybridCache),
-}
-
-impl DbCache for BenchCache {
-    async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
-        match self {
-            Self::Foyer(c) => c.get_block(key).await,
-            Self::Hybrid(c) => c.get_block(key).await,
-        }
-    }
-
-    async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
-        match self {
-            Self::Foyer(c) => c.get_index(key).await,
-            Self::Hybrid(c) => c.get_index(key).await,
-        }
-    }
-
-    async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
-        match self {
-            Self::Foyer(c) => c.get_filter(key).await,
-            Self::Hybrid(c) => c.get_filter(key).await,
-        }
-    }
-
-    async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
-        match self {
-            Self::Foyer(c) => c.get_stats(key).await,
-            Self::Hybrid(c) => c.get_stats(key).await,
-        }
-    }
-
-    async fn insert(&self, key: CachedKey, value: CachedEntry) {
-        match self {
-            Self::Foyer(c) => c.insert(key, value).await,
-            Self::Hybrid(c) => c.insert(key, value).await,
-        }
-    }
-
-    async fn remove(&self, key: &CachedKey) {
-        match self {
-            Self::Foyer(c) => c.remove(key).await,
-            Self::Hybrid(c) => c.remove(key).await,
-        }
-    }
-
-    fn entry_count(&self) -> u64 {
-        match self {
-            Self::Foyer(c) => c.entry_count(),
-            Self::Hybrid(c) => c.entry_count(),
-        }
-    }
-
-    async fn close(&self) -> Result<(), Error> {
-        match self {
-            Self::Foyer(c) => c.close().await,
-            Self::Hybrid(c) => c.close().await,
-        }
-    }
-
-    async fn flush_scope(&self, db_cache_id: u64) -> Result<(), Error> {
-        match self {
-            Self::Foyer(c) => c.flush_scope(db_cache_id).await,
-            Self::Hybrid(c) => c.flush_scope(db_cache_id).await,
-        }
-    }
-
-    async fn flush_to_disk(&self) -> Result<(), Error> {
-        match self {
-            Self::Foyer(c) => c.flush_to_disk().await,
-            Self::Hybrid(c) => c.flush_to_disk().await,
-        }
-    }
-
-    async fn fetch_block<L, Fut>(&self, key: CachedKey, loader: L) -> Result<CacheFetch, Error>
-    where
-        L: FnOnce() -> Fut + Send,
-        Fut: CacheLoadFuture,
-    {
-        match self {
-            Self::Foyer(c) => c.fetch_block(key, loader).await,
-            Self::Hybrid(c) => c.fetch_block(key, loader).await,
-        }
-    }
-
-    async fn fetch_index<L, Fut>(&self, key: CachedKey, loader: L) -> Result<CacheFetch, Error>
-    where
-        L: FnOnce() -> Fut + Send,
-        Fut: CacheLoadFuture,
-    {
-        match self {
-            Self::Foyer(c) => c.fetch_index(key, loader).await,
-            Self::Hybrid(c) => c.fetch_index(key, loader).await,
-        }
-    }
-
-    async fn fetch_filter<L, Fut>(&self, key: CachedKey, loader: L) -> Result<CacheFetch, Error>
-    where
-        L: FnOnce() -> Fut + Send,
-        Fut: CacheLoadFuture,
-    {
-        match self {
-            Self::Foyer(c) => c.fetch_filter(key, loader).await,
-            Self::Hybrid(c) => c.fetch_filter(key, loader).await,
-        }
-    }
-
-    async fn fetch_stats<L, Fut>(&self, key: CachedKey, loader: L) -> Result<CacheFetch, Error>
-    where
-        L: FnOnce() -> Fut + Send,
-        Fut: CacheLoadFuture,
-    {
-        match self {
-            Self::Foyer(c) => c.fetch_stats(key, loader).await,
-            Self::Hybrid(c) => c.fetch_stats(key, loader).await,
-        }
+slatedb::db_cache_enum! {
+    /// A block or metadata cache that the arguments select.
+    pub(crate) enum BenchCache {
+        Foyer(FoyerCache),
+        Hybrid(FoyerHybridCache),
     }
 }
 

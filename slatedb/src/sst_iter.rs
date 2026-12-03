@@ -1263,6 +1263,7 @@ mod tests {
     use crate::bytes_generator::OrderedBytesGenerator;
     use crate::config::TracingOptions;
     use crate::db_cache::test_utils::TestCache;
+    use crate::db_cache::CacheKind;
     use crate::db_cache::DbCache;
     use crate::db_cache::SplitCache;
     use crate::db_state::{SsTableId, SsTableView};
@@ -1630,7 +1631,11 @@ mod tests {
             .expect("expected iterator for present key");
             let _ = iter.next().await.unwrap();
 
-            assert!(meta_cache.get_filter(&filter_key).await.unwrap().is_some());
+            assert!(meta_cache
+                .get(CacheKind::Filter, &filter_key)
+                .await
+                .unwrap()
+                .is_some());
         }
 
         meta_cache.remove(&filter_key).await;
@@ -1645,7 +1650,11 @@ mod tests {
                 .expect("expected iterator for present key");
         let _ = iter.next().await.unwrap();
 
-        assert!(meta_cache.get_filter(&filter_key).await.unwrap().is_none());
+        assert!(meta_cache
+            .get(CacheKind::Filter, &filter_key)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -1719,7 +1728,11 @@ mod tests {
             .expect("expected iterator for present key");
             let _ = iter.next().await.unwrap();
 
-            assert!(meta_cache.get_index(&index_key).await.unwrap().is_some());
+            assert!(meta_cache
+                .get(CacheKind::Index, &index_key)
+                .await
+                .unwrap()
+                .is_some());
         }
 
         meta_cache.remove(&index_key).await;
@@ -1734,7 +1747,11 @@ mod tests {
                 .expect("expected iterator for present key");
         let _ = iter.next().await.unwrap();
 
-        assert!(meta_cache.get_index(&index_key).await.unwrap().is_none());
+        assert!(meta_cache
+            .get(CacheKind::Index, &index_key)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     fn bloom_filter_enabled_table_store(filter_bits_per_key: u32) -> Arc<TableStore> {
@@ -2473,7 +2490,7 @@ mod tests {
 
         // verify that block was cached
         assert!(block_cache
-            .get_block(&(id, 0).into())
+            .get(CacheKind::Block, &(id, 0).into())
             .await
             .unwrap_or(None)
             .is_some());
@@ -2506,7 +2523,7 @@ mod tests {
 
         // verify that block is not cached
         assert!(block_cache
-            .get_block(&(id, 0).into())
+            .get(CacheKind::Block, &(id, 0).into())
             .await
             .unwrap()
             .is_none());
@@ -3849,39 +3866,24 @@ mod tests {
     }
 
     impl DbCache for PointReadCache {
-        async fn get_block(
+        async fn get(
             &self,
+            kind: CacheKind,
             key: &crate::db_cache::CachedKey,
         ) -> Result<Option<crate::db_cache::CachedEntry>, crate::Error> {
             use std::sync::atomic::Ordering::SeqCst;
-            match self.mode.load(SeqCst) {
-                1 => {
-                    self.started.fetch_add(1, SeqCst);
-                    let _drop = PointReadDrop(self.dropped.clone());
-                    self.release.notified().await;
+            if kind == CacheKind::Block {
+                match self.mode.load(SeqCst) {
+                    1 => {
+                        self.started.fetch_add(1, SeqCst);
+                        let _drop = PointReadDrop(self.dropped.clone());
+                        self.release.notified().await;
+                    }
+                    2 => panic!("point block read panic control"),
+                    _ => {}
                 }
-                2 => panic!("point block read panic control"),
-                _ => {}
             }
-            self.inner.get_block(key).await
-        }
-        async fn get_index(
-            &self,
-            key: &crate::db_cache::CachedKey,
-        ) -> Result<Option<crate::db_cache::CachedEntry>, crate::Error> {
-            self.inner.get_index(key).await
-        }
-        async fn get_filter(
-            &self,
-            key: &crate::db_cache::CachedKey,
-        ) -> Result<Option<crate::db_cache::CachedEntry>, crate::Error> {
-            self.inner.get_filter(key).await
-        }
-        async fn get_stats(
-            &self,
-            key: &crate::db_cache::CachedKey,
-        ) -> Result<Option<crate::db_cache::CachedEntry>, crate::Error> {
-            self.inner.get_stats(key).await
+            self.inner.get(kind, key).await
         }
         async fn insert(
             &self,
@@ -3944,7 +3946,7 @@ mod tests {
         for key in cache.inner.keys() {
             if cache
                 .inner
-                .get_block(&key)
+                .get(CacheKind::Block, &key)
                 .await
                 .unwrap()
                 .and_then(|entry| entry.block())

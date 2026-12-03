@@ -21,7 +21,7 @@ use crate::types::KeyValue;
 /// This trait defines the interface for reading data from SlateDB,
 /// and can be implemented by `Db`, `DbReader` and `DbSnapshot`
 /// to provide a unified interface for read-only operations.
-pub trait DbReadOps {
+pub trait DbReadOps: Sync {
     /// The table types of the iterators that this handle returns.
     type Tables: crate::tablestore::TableTypes;
 
@@ -45,10 +45,7 @@ pub trait DbReadOps {
     fn get<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
-    ) -> impl Future<Output = Result<Option<Bytes>, crate::Error>> + Send
-    where
-        Self: Sync,
-    {
+    ) -> impl Future<Output = Result<Option<Bytes>, crate::Error>> + Send {
         async move { self.get_with_options(key, &ReadOptions::default()).await }
     }
 
@@ -95,10 +92,7 @@ pub trait DbReadOps {
     fn get_key_value<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
-    ) -> impl Future<Output = Result<Option<KeyValue>, crate::Error>> + Send
-    where
-        Self: Sync,
-    {
+    ) -> impl Future<Output = Result<Option<KeyValue>, crate::Error>> + Send {
         async move {
             self.get_key_value_with_options(key, &ReadOptions::default())
                 .await
@@ -146,7 +140,6 @@ pub trait DbReadOps {
         range: T,
     ) -> impl Future<Output = Result<DbIteratorImpl<Self::Tables>, crate::Error>> + Send
     where
-        Self: Sync,
         T: ByteRangeBounds + Send,
     {
         async move { self.scan_with_options(range, &ScanOptions::default()).await }
@@ -193,7 +186,6 @@ pub trait DbReadOps {
         subrange: T,
     ) -> impl Future<Output = Result<DbIteratorImpl<Self::Tables>, crate::Error>> + Send
     where
-        Self: Sync,
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
     {
@@ -222,7 +214,6 @@ pub trait DbReadOps {
         options: &ScanOptions,
     ) -> impl Future<Output = Result<DbIteratorImpl<Self::Tables>, crate::Error>> + Send
     where
-        Self: Sync,
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
     {
@@ -243,7 +234,7 @@ pub trait DbReadOps {
 /// not wait for the write to become durable in object storage. Call
 /// [`WriteHandle::await_durable`] on the returned handle to wait for one write,
 /// or [`Self::flush`] to flush all pending writes.
-pub trait DbWriteOps {
+pub trait DbWriteOps: Sync {
     /// The transaction type returned by [`Self::begin`]. Stub
     /// implementations supply their own [`DbTransactionOps`] type, while
     /// the real `Db` returns a `DbTransaction`.
@@ -267,7 +258,6 @@ pub trait DbWriteOps {
         value: V,
     ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
     where
-        Self: Sync,
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send,
     {
@@ -315,10 +305,7 @@ pub trait DbWriteOps {
     fn delete<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
-    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
-    where
-        Self: Sync,
-    {
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send {
         async move {
             self.delete_with_options(key, &WriteOptions::default())
                 .await
@@ -366,7 +353,6 @@ pub trait DbWriteOps {
         value: V,
     ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
     where
-        Self: Sync,
         K: AsRef<[u8]> + Send,
         V: AsRef<[u8]> + Send,
     {
@@ -420,10 +406,7 @@ pub trait DbWriteOps {
     fn write(
         &self,
         batch: WriteBatch,
-    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send
-    where
-        Self: Sync,
-    {
+    ) -> impl Future<Output = Result<WriteHandle, crate::Error>> + Send {
         async move {
             self.write_with_options(batch, &WriteOptions::default())
                 .await
@@ -583,7 +566,6 @@ pub trait DbTransactionOps: DbReadOps {
     ///   detection).
     fn commit(self) -> impl Future<Output = Result<Option<WriteHandle>, crate::Error>> + Send
     where
-        Self: Send,
         Self: Sized + Send,
     {
         async move { self.commit_with_options(&WriteOptions::default()).await }
